@@ -830,6 +830,8 @@ def _prescribed_blocks(value: Any) -> Any:
 async def schedule_native_strength_template(
     client: TPClient, library_id: int, item_id: int, athlete_id: int | None, date: str, dry_run: bool,
     plan_id: int | None = None,
+    week: int | None = None,
+    weekday: int | None = None,
 ) -> dict[str, Any]:
     http, headers, err = await _native_session(client)
     if err or http is None or headers is None:
@@ -845,7 +847,16 @@ async def schedule_native_strength_template(
         if str(metadata.get("planId")) != str(plan_id) or not str(destination_id).isdigit():
             await http.aclose()
             return _error("PLAN_UNAVAILABLE", "Could not verify the Training Plan identity.")
-        end = calendar_date.fromisoformat(date) + timedelta(days=1)
+        try:
+            first = calendar_date.fromisoformat(str(metadata.get("startDate"))[:10])
+        except ValueError:
+            await http.aclose()
+            return _error("PLAN_ANCHOR_UNAVAILABLE", "TrainingPeaks did not provide a technical plan anchor.")
+        assert week is not None and weekday is not None
+        monday = first - timedelta(days=first.weekday())
+        slot = monday + timedelta(weeks=week - 1, days=weekday)
+        date = slot.isoformat()
+        end = slot + timedelta(days=1)
         list_url = f"{root}/plans/{plan_id}/workouts/{date}/{end}"
         write_url = f"{root}/plans/{plan_id}/workouts/applyFromLibraryItem"
     async with http:
@@ -871,6 +882,9 @@ async def schedule_native_strength_template(
                 return _error("ALREADY_EXISTS_IN_TARGET", "A Strength workout with this title already exists.")
             result = {"library_id": library_id, "item_id": item_id, "athlete_id": athlete_id,
                       "plan_id": plan_id, "date": date, "title": title, "dry_run": dry_run}
+            if plan_id is not None:
+                result.pop("date")
+                result.update(week=week, weekday=weekday)
             if dry_run:
                 return result
             response = await http.post(write_url, headers=headers, json={
