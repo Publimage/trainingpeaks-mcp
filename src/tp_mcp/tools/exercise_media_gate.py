@@ -155,6 +155,11 @@ def audit_exercise_media(
                         matched.add(item["uid"])
                         break
         for uid in sorted(matched):
+            # Ordinary running strides are activation, not a technical drill.
+            # Coach decision IRONMAN_RUN_STRIDES_MEDIA_OPTIONAL_20261128:
+            # retain identification, but do not require demonstration media.
+            if sport == "run" and uid == "RUN_STRIDES":
+                continue
             resource = by_uid.get(uid)
             if resource is None:
                 issues.append("MEDIA_RESOURCE_NOT_APPROVED:" + uid)
