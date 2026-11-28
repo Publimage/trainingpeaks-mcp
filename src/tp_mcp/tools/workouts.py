@@ -834,7 +834,7 @@ async def tp_copy_workout(
         }
 
     if library_id is not None:
-        if (type(library_id) is not int or library_id <= 0 or target_date is not None
+        if (type(library_id) is not int or library_id <= 0 or target_date not in (None, "")
             or (source_plan_id is not None and (type(source_plan_id) is not int or source_plan_id <= 0))):
             return {"isError": True, "error_code": "VALIDATION_ERROR", "message": "Invalid native library target."}
         from tp_mcp.tools.organization import copy_native_strength_to_library
