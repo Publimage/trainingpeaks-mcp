@@ -812,6 +812,74 @@ async def _read_native_items_http(
         return None, _error("API_ERROR", "Native Strength library returned invalid JSON.")
 
 
+def _prescribed_blocks(value: Any) -> Any:
+    """Ignore instance identifiers and execution fields, retaining exercise identities."""
+    if isinstance(value, list):
+        return [_prescribed_blocks(row) for row in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: item if key == "exercise" else _prescribed_blocks(item)
+        for key, item in value.items()
+        if key not in {"id", "executedValue", "isComplete", "compliancePercent", "setOrigin"}
+    }
+
+
+async def schedule_native_strength_template(
+    client: TPClient, library_id: int, item_id: int, athlete_id: int, date: str, dry_run: bool,
+) -> dict[str, Any]:
+    http, headers, err = await _native_session(client)
+    if err or http is None or headers is None:
+        return err or _error("AUTH_INVALID", "Native library session unavailable.")
+    root = STRENGTH_API_BASE + "/rx/activity/v1"
+    async with http:
+        rows, err = await _read_native_items_http(http, headers, library_id)
+        if err:
+            return err
+        matches = [row for row in rows or [] if _native_item_id(row) == item_id]
+        if len(matches) != 1:
+            return _error("NOT_FOUND", "Could not resolve the exact native template in this library.")
+        template = matches[0]
+        source = template.get("workout") or {}
+        title = template.get("title") or source.get("title")
+        if source.get("workoutType") != "StructuredStrength" or not source.get("blocks") or not title:
+            return _error("UNSUPPORTED_TEMPLATE", "The template is missing its native Strength prescription.")
+        try:
+            calendar = await http.get(f"{root}/workouts/calendar/{athlete_id}/{date}/{date}", headers=headers)
+            items = calendar.json() if calendar.status_code == 200 else None
+            items = items.get("data") if isinstance(items, dict) else items
+            if not isinstance(items, list):
+                return _error("PREFLIGHT_UNAVAILABLE", "Could not verify the destination calendar.")
+            if any(row.get("title") == title for row in items if isinstance(row, dict)):
+                return _error("ALREADY_EXISTS_IN_TARGET", "A Strength workout with this title already exists.")
+            result = {"library_id": library_id, "item_id": item_id, "athlete_id": athlete_id,
+                      "date": date, "title": title, "dry_run": dry_run}
+            if dry_run:
+                return result
+            response = await http.post(f"{root}/libraryContent/workoutLibrary/applyToCalendar", headers=headers, json={
+                "calendarId": athlete_id, "workoutLibraryItemId": item_id, "prescribedDate": date,
+                "prescribedStartTime": None, "orderOnDay": None,
+            })
+            created = response.json().get("data") if response.is_success else None
+            wid = str((created or {}).get("id") or "")
+            if not wid.isdigit():
+                return _error("WRITE_UNVERIFIED", "Check destination before retrying the native copy.")
+            readback = await http.get(f"{root}/workouts/{wid}", headers=headers)
+            persisted = readback.json().get("data") if readback.status_code == 200 else None
+        except (httpx.RequestError, ValueError, AttributeError):
+            return _error("COPY_UNVERIFIED", "Check destination before retrying the native copy.")
+        if not isinstance(persisted, dict) or (
+            str(persisted.get("calendarId")) != str(athlete_id)
+            or str(persisted.get("prescribedDate"))[:10] != date
+            or persisted.get("workoutType") != "StructuredStrength"
+            or persisted.get("title") != title
+            or persisted.get("instructions") != source.get("instructions")
+            or _prescribed_blocks(persisted.get("blocks")) != _prescribed_blocks(source.get("blocks"))
+        ):
+            return _error("READBACK_FAILED", "Native copy did not match the template.", workout_id=wid)
+        return {**result, "workout_id": wid, "verified": True}
+
+
 async def get_native_strength_library_items(
     client: TPClient, library_id: int,
 ) -> dict[str, Any]:
