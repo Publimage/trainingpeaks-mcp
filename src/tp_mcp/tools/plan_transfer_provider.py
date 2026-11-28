@@ -136,6 +136,10 @@ def _note_owner(row: dict[str, Any], owner: int, *, source: bool) -> None:
 
 def _verify_protected_events(request: TransferRequest, events: list[dict[str, Any]]) -> None:
     """Fail closed unless every existing event matches an explicit protected record."""
+    # Preserve existing fail-closed behaviour for callers without an allowlist.
+    if not request.protected_events:
+        _need(not events, "UNSUPPORTED_TARGET_EVENTS")
+        return
     expected = {str(entry["id"]): entry for entry in request.protected_events}
     _need(len(events) == len(expected), "UNRECOGNIZED_TARGET_EVENTS")
     seen: set[str] = set()
