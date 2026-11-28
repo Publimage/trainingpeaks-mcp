@@ -27,6 +27,7 @@ async def test_preview_only_and_correct_target(monkeypatch, capsys):
                 "counts": {"classic": 249, "strength": 27, "note": 31, "attachment": 3},
                 "collisions": [{"kind": "note", "id": "1", "date": "2026-11-30"}]}
     monkeypatch.setattr(preview, "tp_copy_training_plan_to_athlete", mock_copy)
+    monkeypatch.setattr(preview.sys, "argv", ["plan_transfer_manifest_preview.py"])
     assert await preview.main() == 0
     assert args["athlete_id"] == 4480273 and args["plan_id"] == 685173
     assert args["execute"] is False
