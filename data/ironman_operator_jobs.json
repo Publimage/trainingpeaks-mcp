@@ -2410,6 +2410,14 @@
       "scope": "trainingpeaks:lab-athlete:941614:complete-copy-replay-readonly",
       "script": "scripts/ironman_jobs/complete_plan_transfer_lab_verify.py",
       "test": "tests/test_complete_plan_transfer_lab.py"
+    },
+    {
+      "name": "plan_transfer_manifest_preview",
+      "mode": "READ_ONLY",
+      "owner_id": 2116886,
+      "scope": "trainingpeaks:reviewed-plan-transfer-request:read-only-preview",
+      "script": "scripts/ironman_jobs/plan_transfer_manifest_preview.py",
+      "test": "tests/test_plan_transfer_manifest_preview.py"
     }
   ]
 }
