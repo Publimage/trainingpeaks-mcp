@@ -303,3 +303,43 @@ async def test_journal_symlink_is_rejected(tmp_path):
     with pytest.raises(TransferError) as error:
         await transfer(request(), gateway, link, execute=True)
     assert error.value.code == "UNSAFE_JOURNAL" and gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_bounded_batches_resume_exactly_once_and_preserve_parent(tmp_path):
+    gateway = FakeGateway()
+    req = request(batch_limit=2)
+    first = await transfer(req, gateway, tmp_path, execute=True)
+    assert first["status"] == "PARTIAL_VERIFIED"
+    assert first["create_calls_this_run"] == 2
+    assert first["remaining_items"] == 2 and len(first["created_ids"]) == 2
+    assert len(gateway.calls) == 2
+    second = await transfer(req, gateway, tmp_path, execute=True)
+    assert second["status"] == "DONE_VERIFIED"
+    assert second["create_calls_this_run"] == 2
+    assert len(gateway.calls) == 4 and len(second["created_ids"]) == 4
+    note = next(r for r in gateway.rows if r["kind"] == "note")
+    pdf = next(r for r in gateway.rows if r["kind"] == "attachment")
+    assert pdf["parent_id"] == note["id"]
+    third = await transfer(req, gateway, tmp_path, execute=True)
+    assert third["status"] == "DONE_VERIFIED" and third["create_calls_this_run"] == 0
+    assert len(gateway.calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_change_batch_limit_for_existing_request_is_rejected(tmp_path):
+    gateway = FakeGateway()
+    first = await transfer(request(batch_limit=2), gateway, tmp_path, execute=True)
+    assert first["status"] == "PARTIAL_VERIFIED"
+    with pytest.raises(TransferError) as error:
+        await transfer(request(batch_limit=3), gateway, tmp_path, execute=True)
+    assert error.value.code == "JOURNAL_CONFLICT" and len(gateway.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0, -1, 51, "25", True])
+async def test_bad_batch_size_prevents_provider_writes(tmp_path, value):
+    gateway = FakeGateway()
+    with pytest.raises(TransferError) as error:
+        await transfer(request(batch_limit=value), gateway, tmp_path, execute=True)
+    assert error.value.code == "INVALID_BATCH_LIMIT" and gateway.calls == []
