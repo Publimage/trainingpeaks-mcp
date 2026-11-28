@@ -867,7 +867,7 @@ async def tp_schedule_library_workout(
         or type(week) is not int or week < 1 or type(weekday) is not int or not 0 <= weekday <= 6
     ):
         return {"isError": True, "error_code": "VALIDATION_ERROR",
-                "message": "Use native_strength, week and weekday for Training Plans. Calendar dates are for athlete targets."}
+                "message": "Use native_strength, week and weekday for Training Plans."}
 
     if native_strength and athletes is not None:
         return {"isError": True, "error_code": "VALIDATION_ERROR",
