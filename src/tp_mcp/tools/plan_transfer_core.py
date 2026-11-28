@@ -405,8 +405,11 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
         _need(snapshot.digest == request.expected_source_digest, "SOURCE_CHANGED", "Source changed since preview.")
         progress["snapshot"] = snapshot
         path = directory / f"{request_hash}.json"
-        binding = {"request": asdict(request), "source_fingerprint": _sha(asdict(snapshot)),
-                   "day_count": snapshot.day_count}
+        # Journals are JSON on disk: normalize tuple/list fields before comparing
+        # an existing receipt with its in-memory request on safe replay.
+        binding = json.loads(_json({"request": asdict(request),
+                                    "source_fingerprint": _sha(asdict(snapshot)),
+                                    "day_count": snapshot.day_count}))
         if path.exists() or path.is_symlink():
             journal = _read_journal(path)
             _need(journal.get("binding") == binding,
