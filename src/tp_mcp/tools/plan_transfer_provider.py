@@ -80,7 +80,17 @@ def _rows(data: Any, code: str) -> list[dict[str, Any]]:
 
 
 def _order(row: dict[str, Any]) -> int:
+    # The provider sometimes omits orderOnDay for a valid calendar workout.
+    # Prefer the other native sort field when supplied. If both fields are
+    # absent, preserve the stable source list order via Python stable sorting
+    # with the ordinary order-zero default; never invent a positive rank.
     value = row.get("orderOnDay")
+    if value is None:
+        value = row.get("sortOrder")
+    if value is None:
+        _need(row.get("workoutId") is not None or row.get("id") is not None,
+              "ORDER_ITEM_ID_MISSING")
+        return 0
     _need(type(value) is int and value >= 0, "ORDER_NOT_READABLE")
     return cast(int, value)
 
