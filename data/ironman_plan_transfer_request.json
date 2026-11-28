@@ -1,6 +1,6 @@
 {
   "schema": "IRONMAN_PLAN_TRANSFER_REQUEST_V1",
-  "operation": "PREVIEW_ONLY",
+  "operation": "EXECUTE_BATCH",
   "owner_id": 2116886,
   "source_plan_id": 685173,
   "athlete_id": 4480273,
@@ -62,5 +62,7 @@
       "is_hidden": false,
       "distance": 226.2
     }
-  ]
+  ],
+  "expected_source_digest": "9dd0e959a1eab76cd13332d855f0505f0e46b435a32cb0d8c0422b4e2c1cb57a",
+  "batch_limit": 35
 }
