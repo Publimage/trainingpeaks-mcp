@@ -2140,6 +2140,8 @@ TOOLS.append(Tool(
                                 "is_hidden", "distance"],
                 "additionalProperties": False},
             },
+            "batch_limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 50,
+                            "description": "Bounded verified creations per call; same value on resume."},
             "execute": {"type": "boolean", "default": False},
         },
         "required": ["plan_id", "athlete_id", "start_date", "request_id"],
@@ -2694,6 +2696,7 @@ async def _h_copy_training_plan_to_athlete(args):
         expected_source_digest=args.get("expected_source_digest"),
         protected_notes=args.get("protected_notes"),
         protected_events=args.get("protected_events"),
+        batch_limit=args.get("batch_limit"),
         execute=args.get("execute", False),
     )
 
