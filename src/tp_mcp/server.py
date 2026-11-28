@@ -129,6 +129,7 @@ from tp_mcp.tools import (
     tp_rename_group,
     tp_reorder_workouts,
     tp_schedule_library_workout,
+    tp_save_custom_exercise,
     tp_search_exercises,
     tp_set_workout_note,
     tp_unpair_workout,
@@ -1720,13 +1721,19 @@ TOOLS = [
     Tool(
         name="tp_search_exercises",
         description=(
-            "Search the built-in strength exercise library by name (offline). "
-            "Returns library exercise IDs to use in tp_create_strength_workout, "
-            "plus each exercise's native parameters and a demo video URL."
+            "Search standard and coach-created Strength Builder exercises with scope=all, or read by ID. "
+            "Returns exercise IDs for tp_create_strength_workout. "
+            "Lookup by exercise_id returns native parameters, instructions and video when available."
         ),
         input_schema={
             "type": "object",
             "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["snapshot", "all", "standard", "custom"],
+                    "description": "Live catalogue scopes or the offline standard snapshot (default).",
+                },
+                "exercise_id": {"type": "string", "description": "Read the live exercise detail by exact ID."},
                 "query": {"type": "string", "description": "Exercise name substring (case-insensitive)."},
                 "limit": {"type": "integer", "description": "Max results, 1-100 (default 20)."},
                 "muscle_group": {
@@ -1734,7 +1741,27 @@ TOOLS = [
                     "description": "Optional muscle-group filter, e.g. 'glute', 'hamstring', 'chest'.",
                 },
             },
-            "required": ["query"],
+        },
+    ),
+    Tool(
+        name="tp_save_custom_exercise",
+        description=(
+            "Preview, create or update a coach-created Strength Builder exercise. "
+            "Check live standard and custom titles and aliases first. Readback is mandatory. "
+            "Supply equivalent_names from the coaching prescription to check alternate names."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "exercise_id": {"type": "string", "description": "Omit to create. Supply exact ID to update."},
+                "equivalent_names": {"type": "array", "items": {"type": "string"}},
+                "dry_run": {"type": "boolean", "default": True},
+                "fields": {
+                    "type": "object",
+                    "description": "Native title, instructions, videoUrl, primaryMuscleGroups and parameters.",
+                },
+            },
+            "required": ["fields"],
         },
     ),
     Tool(
@@ -2132,8 +2159,8 @@ _ATHLETE_EXEMPT_TOOLS = {
     "tp_copy_training_plan_to_athlete",
     # Coach-scoped — enumerates methods under the caller's own user, not an athlete.
     "tp_get_zone_methods",
-    # Offline exercise-library search — not athlete-scoped.
-    "tp_search_exercises",
+    # Strength exercise catalogue is scoped to the authenticated account.
+    "tp_search_exercises", "tp_save_custom_exercise",
     # Hard-locked pilot, not athlete-scoped and never accepts override.
     "tp_create_strength_plan_lab_probe",
     "tp_batch_add_intermediate_strength",
@@ -2237,6 +2264,7 @@ _NON_IDEMPOTENT_WRITES = {
     "tp_batch_add_beginner_strength",
     "tp_create_strength_plan_lab_probe",
     "tp_create_strength_workout",
+    "tp_save_custom_exercise",
     "tp_create_workout",
     "tp_create_zones",
     "tp_log_metrics",
@@ -2481,7 +2509,16 @@ async def _h_analyze(args):
 async def _h_search_exercises(args):
     return await tp_search_exercises(
         query=args.get("query", ""), limit=args.get("limit", 20),
-        muscle_group=args.get("muscle_group"))
+        muscle_group=args.get("muscle_group"), scope=args.get("scope", "snapshot"),
+        exercise_id=args.get("exercise_id"))
+
+@_handler("tp_save_custom_exercise")
+async def _h_save_custom_exercise(args):
+    return await tp_save_custom_exercise(
+        fields=args["fields"], exercise_id=args.get("exercise_id"),
+        equivalent_names=args.get("equivalent_names"), dry_run=args.get("dry_run", True),
+    )
+
 
 @_handler("tp_batch_add_intermediate_strength")
 async def _h_batch_add_intermediate_strength(args):
