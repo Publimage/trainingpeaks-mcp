@@ -903,7 +903,8 @@ async def tp_schedule_library_workout(
 
         if native_strength:
             return await schedule_native_strength_template(
-                client, int(lib_validated.workout_id), int(item_validated.workout_id), athlete_id, date, dry_run, plan_id,
+                client, int(lib_validated.workout_id), int(item_validated.workout_id),
+                athlete_id, date, dry_run, plan_id,
             )
         if dry_run:
             return {"isError": True, "error_code": "VALIDATION_ERROR",
