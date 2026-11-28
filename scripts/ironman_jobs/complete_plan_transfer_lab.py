@@ -37,7 +37,7 @@ START_DATE = "2028-01-03"
 VISIBLE_THROUGH = "2028-01-16"
 REQUEST_ID = "complete-plan-transfer-winter-test-v1"
 DAY_COUNT = 56
-COUNTS = {"classic": 58, "strength": 16, "note": 9, "attachment": 1}
+COUNTS = {"classic": 58, "strength": 16, "note": 9, "attachment": 2}
 OUTSIDE_WINDOWS = (("2027-12-27", "2028-01-02"), ("2028-02-28", "2028-03-05"))
 RECEIPT_SCHEMA = "COMPLETE_PLAN_TRANSFER_LAB_V1"
 
