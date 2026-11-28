@@ -990,17 +990,7 @@ TOOLS = [
             "required": ["plan_id", "start_date"],
         },
     ),
-    @_handler("tp_copy_training_plan_to_athlete")
-async def _h_copy_training_plan_to_athlete(args):
-    return await tp_copy_training_plan_to_athlete(
-        plan_id=args["plan_id"], athlete_id=args["athlete_id"],
-        start_date=args["start_date"], request_id=args["request_id"],
-        visible_through=args.get("visible_through"),
-        expected_source_digest=args.get("expected_source_digest"),
-        execute=args.get("execute", False),
-    )
-
-# --- Athlete Settings ---
+    # --- Athlete Settings ---
     Tool(
         name="tp_get_athlete_settings",
         description=(
@@ -2667,6 +2657,16 @@ async def _h_get_training_plan_workouts(args): return await tp_get_training_plan
 @_handler("tp_apply_training_plan")
 async def _h_apply_training_plan(args):
     return await tp_apply_training_plan(plan_id=args["plan_id"], start_date=args["start_date"])
+
+@_handler("tp_copy_training_plan_to_athlete")
+async def _h_copy_training_plan_to_athlete(args):
+    return await tp_copy_training_plan_to_athlete(
+        plan_id=args["plan_id"], athlete_id=args["athlete_id"],
+        start_date=args["start_date"], request_id=args["request_id"],
+        visible_through=args.get("visible_through"),
+        expected_source_digest=args.get("expected_source_digest"),
+        execute=args.get("execute", False),
+    )
 
 # --- Athlete Settings ---
 @_handler("tp_get_athlete_settings")
