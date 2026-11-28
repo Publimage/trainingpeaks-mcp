@@ -29,6 +29,7 @@ def _snapshot():
     items += [TransferItem("strength", f"s{i}", i * 3, 2, {"title": f"Private gym {i}"}) for i in range(16)]
     items += [TransferItem("note", f"n{i}", i * 6, 3, {"title": f"Private note {i}"}) for i in range(9)]
     items.append(TransferItem("attachment", "n0/a1", 0, 0, {"fileName": "guide.pdf", "sha256": "f" * 64}, "n0"))
+    items.append(TransferItem("attachment", "n0/a2", 0, 1, {"fileName": "fueling.pdf", "sha256": "e" * 64}, "n0"))
     return PlanSnapshot(lab.SOURCE_PLAN_ID, "WINTER offline fixture", "2027-01-04", 56, SOURCE, items)
 
 
@@ -129,15 +130,15 @@ async def test_source_shape_guard_runs_before_mutation(memory, change):
 async def test_full_copy_then_read_only_replay_acceptance(memory):
     result = await lab.run_execute()
     assert result["status"] == "DONE_VERIFIED" and result["counts"] == lab.COUNTS
-    assert len(memory.calls) == 84 and result["outside_verified"] and result["source_verified"]
+    assert len(memory.calls) == 85 and result["outside_verified"] and result["source_verified"]
     assert memory.receipt_existed_before_write
     receipt = lab._read_receipt()
-    assert receipt["source_digest"] == SOURCE and len(receipt["result"]["created_ids"]) == 84
+    assert receipt["source_digest"] == SOURCE and len(receipt["result"]["created_ids"]) == 85
     assert lab._receipt_path().parent.name == "lab-acceptance"
     assert lab._receipt_path().stat().st_mode & 0o777 == 0o600
     replay = await lab.run_verify()
     assert replay["status"] == "DONE_VERIFIED" and replay["create_attempts"] == 0
-    assert replay["create_calls_this_run"] == 0 and len(memory.calls) == 84
+    assert replay["create_calls_this_run"] == 0 and len(memory.calls) == 85
     assert replay["created_ids"] == result["created_ids"]
     assert any(row["hidden"] for row in memory.rows) and any(not row["hidden"] for row in memory.rows)
 
@@ -172,8 +173,8 @@ async def test_process_kill_preserves_receipt_and_resumes_same_copy(memory):
         await lab.run_execute()
     assert lab._read_receipt()["status"] == "PREPARED" and len(memory.rows) == 1
     result = await lab.run_execute()
-    assert result["status"] == "DONE_VERIFIED" and len(memory.calls) == 84
-    assert len(memory.rows) == 84 and len(set(memory.calls)) == 84
+    assert result["status"] == "DONE_VERIFIED" and len(memory.calls) == 85
+    assert len(memory.rows) == 85 and len(set(memory.calls)) == 85
 
 
 @pytest.mark.asyncio
@@ -182,14 +183,14 @@ async def test_outside_drift_after_copy_is_not_reported_as_acceptance(memory, mo
     result = await lab.run_execute()
     assert result["status"] == "BLOCKED" and result["error_code"] == "LAB_OUTSIDE_DRIFT"
     assert result["source_verified"] is True and result["outside_verified"] is False
-    assert len(result["created_ids"]) == 84 and lab._read_receipt()["status"] == "BLOCKED"
+    assert len(result["created_ids"]) == 85 and lab._read_receipt()["status"] == "BLOCKED"
 
 
 @pytest.mark.asyncio
 async def test_outside_read_failure_keeps_created_ids_and_no_private_error(memory, monkeypatch, capsys):
     monkeypatch.setattr(lab, "_outside_digest", AsyncMock(side_effect=[OUTSIDE, RuntimeError("secret-body")]))
     result = await lab.run_execute()
-    assert result["error_code"] == "LAB_OUTSIDE_UNVERIFIED" and len(result["created_ids"]) == 84
+    assert result["error_code"] == "LAB_OUTSIDE_UNVERIFIED" and len(result["created_ids"]) == 85
     assert "secret-body" not in capsys.readouterr().out
     assert lab._read_receipt()["status"] == "BLOCKED"
 
@@ -200,7 +201,7 @@ async def test_changed_source_digest_cannot_rebind_lab_receipt(memory):
     memory.snapshot = replace(memory.snapshot, digest="b" * 64)
     with pytest.raises(TransferError) as error:
         await lab.run_execute()
-    assert error.value.code == "LAB_SOURCE_CHANGED" and len(memory.calls) == 84
+    assert error.value.code == "LAB_SOURCE_CHANGED" and len(memory.calls) == 85
 
 
 @pytest.mark.asyncio
@@ -211,7 +212,7 @@ async def test_verify_subclass_blocks_all_provider_creates_even_if_local_journal
     memory.rows.clear()
     with pytest.raises(TransferError) as error:
         await lab.run_verify()
-    assert error.value.code == "LAB_REPLAY_FAILED" and len(memory.calls) == 84
+    assert error.value.code == "LAB_REPLAY_FAILED" and len(memory.calls) == 85
 
 
 @pytest.mark.asyncio
