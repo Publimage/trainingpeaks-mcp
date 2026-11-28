@@ -804,8 +804,11 @@ async def tp_delete_workout(workout_id: str) -> dict[str, Any]:
 
 async def tp_copy_workout(
     workout_id: str,
-    target_date: str,
+    target_date: str | None = None,
     title: str | None = None,
+    library_id: int | None = None,
+    source_plan_id: int | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Copy an existing workout to a new date.
 
@@ -829,6 +832,19 @@ async def tp_copy_workout(
             "error_code": "VALIDATION_ERROR",
             "message": msg,
         }
+
+    if library_id is not None:
+        if (type(library_id) is not int or library_id <= 0 or target_date is not None
+            or (source_plan_id is not None and (type(source_plan_id) is not int or source_plan_id <= 0))):
+            return {"isError": True, "error_code": "VALIDATION_ERROR", "message": "Invalid native library target."}
+        from tp_mcp.tools.organization import copy_native_strength_to_library
+
+        async with TPClient() as client:
+            return await copy_native_strength_to_library(
+                client, int(validated.workout_id), library_id, title, dry_run, source_plan_id,
+            )
+    if target_date is None or source_plan_id is not None or dry_run:
+        return {"isError": True, "error_code": "VALIDATION_ERROR", "message": "Provide a target date or library."}
 
     try:
         from datetime import date as date_type

@@ -365,9 +365,12 @@ TOOLS = [
             "properties": {
                 "workout_id": {"type": "string", "description": "Source workout ID"},
                 "target_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "library_id": {"type": "integer", "description": "Native Strength destination library."},
+                "source_plan_id": {"type": "integer", "description": "Source plan for native library copy."},
+                "dry_run": {"type": "boolean", "description": "Preview native library copy."},
                 "title": {"type": "string", "description": "Optional title override"},
             },
-            "required": ["workout_id", "target_date"],
+            "required": ["workout_id"],
         },
     ),
     Tool(
@@ -1694,6 +1697,9 @@ TOOLS = [
                 "library_id": {"type": "string"},
                 "item_id": {"type": "string"},
                 "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "plan_id": {"type": "integer", "description": "Target plan for a native Strength copy."},
+                "native_strength": {"type": "boolean", "description": "Use the native Strength template."},
+                "dry_run": {"type": "boolean", "description": "Preview a native Strength copy without saving."},
                 "athletes": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2379,8 +2385,9 @@ async def _h_delete_workout(args): return await tp_delete_workout(workout_id=arg
 @_handler("tp_copy_workout")
 async def _h_copy_workout(args):
     return await tp_copy_workout(
-        workout_id=args["workout_id"], target_date=args["target_date"],
-        title=args.get("title"),
+        workout_id=args["workout_id"], target_date=args.get("target_date"),
+        title=args.get("title"), library_id=args.get("library_id"),
+        source_plan_id=args.get("source_plan_id"), dry_run=args.get("dry_run", False),
     )
 
 @_handler("tp_reorder_workouts")
@@ -2920,7 +2927,8 @@ async def _h_update_lib_item(args):
 async def _h_schedule_lib(args):
     return await tp_schedule_library_workout(
         library_id=args["library_id"], item_id=args["item_id"], date=args["date"],
-        athletes=args.get("athletes"),
+        athletes=args.get("athletes"), native_strength=args.get("native_strength", False),
+        dry_run=args.get("dry_run", False), plan_id=args.get("plan_id"),
     )
 
 
