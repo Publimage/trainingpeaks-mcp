@@ -15,7 +15,7 @@ from tp_mcp.tools.exercise_media_gate import (
     assert_exercise_media_ready,
     normalize_media_sport,
 )
-from tp_mcp.tools.organization import get_native_strength_library_items
+from tp_mcp.tools.organization import get_native_strength_library_items, schedule_native_strength_template
 
 logger = logging.getLogger("tp-mcp")
 
@@ -811,6 +811,8 @@ async def tp_schedule_library_workout(
     item_id: str,
     date: str,
     athletes: list[str] | None = None,
+    native_strength: bool = False,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Schedule a library template to a calendar date.
 
@@ -855,6 +857,10 @@ async def tp_schedule_library_workout(
             "message": f"Invalid date: {date}",
         }
 
+    if native_strength and athletes is not None:
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Select a single calendar for a native Strength template."}
+
     if athletes is not None:
         if athlete_override.get() is not None:
             return {
@@ -886,6 +892,15 @@ async def tp_schedule_library_workout(
                     "error_code": "AUTH_INVALID",
                     "message": "Could not get athlete ID. Re-authenticate.",
                 }
+
+        if native_strength:
+            assert athlete_id is not None
+            return await schedule_native_strength_template(
+                client, int(lib_validated.workout_id), int(item_validated.workout_id), athlete_id, date, dry_run,
+            )
+        if dry_run:
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Preview is available for native Strength templates."}
 
         # Fetch the template to copy
         items_endpoint = f"/exerciselibrary/v2/libraries/{lib_validated.workout_id}/items"
