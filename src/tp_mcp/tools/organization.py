@@ -897,6 +897,72 @@ async def schedule_native_strength_template(
         return {**result, "workout_id": wid, "verified": True}
 
 
+async def copy_native_strength_to_library(
+    client: TPClient, workout_id: int, library_id: int, title: str | None, dry_run: bool,
+    plan_id: int | None = None,
+) -> dict[str, Any]:
+    owner = await client._get_user_data()
+    libraries, err = await _read_library_inventory(client)
+    if err:
+        return err
+    if not isinstance(owner, dict) or not _owned_library(libraries or [], library_id, owner.get("personId")):
+        return _error("PROTECTED_RESOURCE", "The destination must be a coach-owned library.")
+    http, headers, err = await _native_session(client)
+    if err or http is None or headers is None:
+        return err or _error("AUTH_INVALID", "Native library session unavailable.")
+    root = STRENGTH_API_BASE + "/rx/activity/v1"
+    async with http:
+        if plan_id is None:
+            source_calendar = await client.ensure_athlete_id()
+        else:
+            plan = await client.get(f"/plans/v1/plans/{plan_id}")
+            metadata = plan.data if not plan.is_error and isinstance(plan.data, dict) else {}
+            source_calendar = metadata.get("planPersonId") if str(metadata.get("planId")) == str(plan_id) else None
+        try:
+            response = await http.get(f"{root}/workouts/{workout_id}", headers=headers)
+            source = response.json().get("data") if response.status_code == 200 else None
+            if not isinstance(source, dict) or not source_calendar or (
+                str(source.get("calendarId")) != str(source_calendar)
+                or source.get("workoutType") != "StructuredStrength"
+                or not source.get("blocks")
+            ):
+                return _error("SOURCE_UNVERIFIED", "The native workout could not be bound to the selected source.")
+            if any(source.get(field) for field in (
+                "completedDateTime", "completionSource", "executedDurationInSeconds", "files", "attachments",
+            )) or (source.get("snapshot") or {}).get("completedSets"):
+                return _error("SOURCE_HAS_HISTORY", "Copying this source could include history or attachments.")
+            name = (title or source.get("title") or "").strip()
+            if not name:
+                return _error("VALIDATION_ERROR", "The library template requires a title.")
+            rows, err = await _read_native_items_http(http, headers, library_id)
+            if err:
+                return err
+            if any(row.get("title") == name for row in rows or []):
+                return _error("ALREADY_EXISTS_IN_TARGET", "A native template with this title already exists.")
+            result = {"workout_id": workout_id, "library_id": library_id, "title": name, "dry_run": dry_run}
+            if dry_run:
+                return result
+            response = await http.post(f"{root}/LibraryContent/workoutLibrary/createFromWorkout",
+                                       headers=headers, json={
+                                           "libraryId": library_id, "title": name, "workoutId": workout_id,
+                                           "workoutLibraryItemType": "ActivityWorkoutTemplate",
+                                       })
+            if not response.is_success:
+                return _error("COPY_UNVERIFIED", "Check the destination library before retrying.")
+            rows, err = await _read_native_items_http(http, headers, library_id)
+        except (httpx.RequestError, ValueError, AttributeError):
+            return _error("COPY_UNVERIFIED", "Check the destination library before retrying.")
+        matches = [row for row in rows or [] if row.get("title") == name]
+        if err or len(matches) != 1:
+            return _error("READBACK_FAILED", "The new native library template could not be identified.")
+        target = matches[0].get("workout") or {}
+        if (target.get("workoutType") != "StructuredStrength"
+            or target.get("instructions") != source.get("instructions")
+            or _prescribed_blocks(target.get("blocks")) != _prescribed_blocks(source.get("blocks"))):
+            return _error("READBACK_FAILED", "The copied prescription does not match the source.")
+        return {**result, "item_id": _native_item_id(matches[0]), "verified": True}
+
+
 async def get_native_strength_library_items(
     client: TPClient, library_id: int,
 ) -> dict[str, Any]:
