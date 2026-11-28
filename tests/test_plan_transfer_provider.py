@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,8 @@ from tp_mcp.tools.plan_transfer_provider import (
     _classic,
     _native_payload,
     _note_orders,
+    _verify_protected_events,
+    _exclude_protected_notes,
     _order,
     _pdf,
     _strength,
@@ -477,3 +480,80 @@ def test_missing_order_on_day_uses_stable_default():
         _order({"title": "Missing ID"})
     with pytest.raises(TransferError):
         _order({"workoutId": 501, "orderOnDay": -1})
+
+
+def _protected_request():
+    n = {"id": 800, "date": "2028-01-03", "title": "Countdown",
+         "description": "", "is_hidden": False}
+    e = {"id": 125, "date": "2028-01-07", "name": "IRONMAN Test",
+         "event_type": "MultisportTriathlon", "priority": "A",
+         "is_hidden": False, "distance": 226.2}
+    return n, e
+
+
+@pytest.mark.asyncio
+async def test_protected_event_and_note_are_read_only_and_not_collisions(setup_gateway):
+    gateway, client, _, request = setup_gateway
+    n, e = _protected_request()
+    request = replace(request, protected_notes=(n,), protected_events=(e,))
+    event = {"id": 125, "personId": ATHLETE, "eventDate": "2028-01-07T00:00:00",
+             "name": "IRONMAN Test", "eventType": "MultisportTriathlon",
+             "atpPriority": "A", "isHidden": False, "distance": 226.2}
+    client.data[f"/fitness/v6/athletes/{ATHLETE}/events/2028-01-03/2028-01-09"] = [event]
+    countdown = {**note(), "id": 800, "title": "Countdown", "description": "",
+                 "noteDate": "2028-01-03T00:00:00", "attachments": []}
+    copied = {**note(), "id": 900, "title": "New planned note",
+              "noteDate": "2028-01-03T00:00:00", "attachments": []}
+    client.data[f"/fitness/v2/athletes/{ATHLETE}/calendarNote/2028-01-03/2028-01-09"] = [
+        countdown, copied
+    ]
+    await gateway.preflight(request)
+    rows = await gateway.inventory(request)
+    assert [row["id"] for row in rows if row["kind"] == "note"] == ["900"]
+    assert [row["order"] for row in rows if row["kind"] == "note"] == [0]
+    assert all(row["kind"] != "event" for row in rows)
+    assert client.writes == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("name", "Fake race"), ("distance", 180.0),
+    ("atpPriority", "B"), ("personId", 999),
+])
+def test_protected_race_event_mismatch_fails_closed(field, value):
+    _, e = _protected_request()
+    request = TransferRequest("test", PLAN, ATHLETE, "2028-01-03",
+                              protected_events=(e,))
+    event = {"id": 125, "personId": ATHLETE, "eventDate": "2028-01-07T00:00:00",
+             "name": "IRONMAN Test", "eventType": "MultisportTriathlon",
+             "atpPriority": "A", "isHidden": False, "distance": 226.2}
+    event[field] = value
+    with pytest.raises(TransferError) as error:
+        _verify_protected_events(request, [event])
+    assert error.value.code == "PROTECTED_EVENT_DRIFT"
+
+
+def test_protected_extra_event_or_missing_event_fails_closed():
+    _, e = _protected_request()
+    request = TransferRequest("test", PLAN, ATHLETE, "2028-01-03",
+                              protected_events=(e,))
+    with pytest.raises(TransferError) as error:
+        _verify_protected_events(request, [])
+    assert error.value.code == "UNRECOGNIZED_TARGET_EVENTS"
+
+
+def test_protected_notes_mismatch_fails_closed():
+    n, _ = _protected_request()
+    request = TransferRequest("test", PLAN, ATHLETE, "2028-01-03",
+                              protected_notes=(n,))
+    good = {**note(), "id": 800, "title": "Countdown", "description": "",
+            "noteDate": "2028-01-03T00:00:00", "attachments": []}
+    from datetime import date
+    assert _exclude_protected_notes(request, [good], date(2028, 1, 3),
+                                    date(2028, 1, 9)) == []
+    for bad in [{**good, "title": "Changed"},
+                {**good, "attachments": [attachment()]},
+                {**good, "isHidden": True}]:
+        with pytest.raises(TransferError) as error:
+            _exclude_protected_notes(request, [bad], date(2028, 1, 3),
+                                     date(2028, 1, 9))
+        assert error.value.code == "PROTECTED_NOTE_DRIFT"
