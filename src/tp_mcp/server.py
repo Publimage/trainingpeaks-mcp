@@ -2113,6 +2113,33 @@ TOOLS.append(Tool(
             },
             "expected_source_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$",
                                        "description": "Source digest from the preview; required when execute=true."},
+            "protected_notes": {
+                "type": "array", "maxItems": 25,
+                "description": "Existing athlete notes to protect and verify, not transfer or delete.",
+                "items": {"type": "object", "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "date": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "is_hidden": {"type": "boolean"},
+                }, "required": ["id", "date", "title", "description", "is_hidden"],
+                "additionalProperties": False},
+            },
+            "protected_events": {
+                "type": "array", "maxItems": 25,
+                "description": "Existing race events to protect and verify, not transfer or delete.",
+                "items": {"type": "object", "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "date": {"type": "string"},
+                    "name": {"type": "string"},
+                    "event_type": {"type": "string"},
+                    "priority": {"type": "string"},
+                    "is_hidden": {"type": "boolean"},
+                    "distance": {"type": "number", "exclusiveMinimum": 0},
+                }, "required": ["id", "date", "name", "event_type", "priority",
+                                "is_hidden", "distance"],
+                "additionalProperties": False},
+            },
             "execute": {"type": "boolean", "default": False},
         },
         "required": ["plan_id", "athlete_id", "start_date", "request_id"],
@@ -2665,6 +2692,8 @@ async def _h_copy_training_plan_to_athlete(args):
         start_date=args["start_date"], request_id=args["request_id"],
         visible_through=args.get("visible_through"),
         expected_source_digest=args.get("expected_source_digest"),
+        protected_notes=args.get("protected_notes"),
+        protected_events=args.get("protected_events"),
         execute=args.get("execute", False),
     )
 
