@@ -359,12 +359,12 @@ TOOLS = [
     ),
     Tool(
         name="tp_copy_workout",
-        description="Copy a workout to a new date. Copies structure, description, planned fields.",
+        description="Copy a workout to a calendar date or save native Strength to an undated library.",
         input_schema={
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Source workout ID"},
-                "target_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "target_date": {"type": "string", "description": "YYYY-MM-DD for calendar copies. Omit for library copies."},
                 "library_id": {"type": "integer", "description": "Native Strength destination library."},
                 "source_plan_id": {"type": "integer", "description": "Source plan for native library copy."},
                 "dry_run": {"type": "boolean", "description": "Preview native library copy."},
