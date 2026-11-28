@@ -770,3 +770,33 @@ async def test_custom_save_checks_aliases_before_requesting_provider_identity():
     assert blocked["error_code"] == "EXERCISE_ALREADY_EXISTS"
     http.post.assert_not_awaited()
     http.put.assert_not_awaited()
+
+async def test_custom_save_creates_and_edits_using_same_provider_save():
+    index = {"data": {"exercises": [{"exerciseId": "144", "title": "Goblet Squat"}]}}
+    exercise = {"id": "custom-7", "title": "LAB foot doming", "canEdit": True}
+    edited = dict(exercise, instructions="Keep toes relaxed.")
+    http = AsyncMock()
+    http.get.side_effect = [
+        MagicMock(status_code=200, json=lambda: index),
+        MagicMock(status_code=200, json=lambda: {"data": exercise}),
+        MagicMock(status_code=200, json=lambda: {"data": {"exercises": [
+            {"exerciseId": "custom-7", "title": exercise["title"], "canEdit": True},
+        ]}}),
+        MagicMock(status_code=200, json=lambda: {"data": exercise}),
+        MagicMock(status_code=200, json=lambda: {"data": edited}),
+    ]
+    http.post.return_value = MagicMock(is_success=True, json=lambda: {"data": {"id": "custom-7", "canEdit": True}})
+    http.put.return_value = MagicMock(is_success=True)
+    with patch("tp_mcp.tools.strength.TPClient") as factory, patch(
+        "tp_mcp.tools.strength.httpx.AsyncClient"
+    ) as transport:
+        factory.return_value.__aenter__.return_value = _mock_tp_client()
+        transport.return_value.__aenter__.return_value = http
+        created = await tp_save_custom_exercise({"title": exercise["title"]}, dry_run=False)
+        updated = await tp_save_custom_exercise(
+            {"instructions": edited["instructions"]}, exercise_id="custom-7", dry_run=False,
+        )
+    assert created == {"verified": True, "exercise": exercise}
+    assert updated == {"verified": True, "exercise": edited}
+    assert http.post.await_count == 1
+    assert [call.kwargs["json"] for call in http.put.await_args_list] == [exercise, edited]
