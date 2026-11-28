@@ -813,6 +813,7 @@ async def tp_schedule_library_workout(
     athletes: list[str] | None = None,
     native_strength: bool = False,
     dry_run: bool = False,
+    plan_id: int | None = None,
 ) -> dict[str, Any]:
     """Schedule a library template to a calendar date.
 
@@ -857,6 +858,13 @@ async def tp_schedule_library_workout(
             "message": f"Invalid date: {date}",
         }
 
+    if plan_id is not None and (
+        type(plan_id) is not int or plan_id <= 0 or not native_strength
+        or athletes is not None or athlete_override.get() is not None
+    ):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "A Training Plan requires native_strength and no athlete target."}
+
     if native_strength and athletes is not None:
         return {"isError": True, "error_code": "VALIDATION_ERROR",
                 "message": "Select a single calendar for a native Strength template."}
@@ -884,7 +892,7 @@ async def tp_schedule_library_workout(
 
     async with TPClient() as client:
         athlete_id: int | None = None
-        if athletes is None:
+        if athletes is None and plan_id is None:
             athlete_id = await client.ensure_athlete_id()
             if not athlete_id:
                 return {
@@ -894,9 +902,8 @@ async def tp_schedule_library_workout(
                 }
 
         if native_strength:
-            assert athlete_id is not None
             return await schedule_native_strength_template(
-                client, int(lib_validated.workout_id), int(item_validated.workout_id), athlete_id, date, dry_run,
+                client, int(lib_validated.workout_id), int(item_validated.workout_id), athlete_id, date, dry_run, plan_id,
             )
         if dry_run:
             return {"isError": True, "error_code": "VALIDATION_ERROR",
