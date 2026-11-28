@@ -16,6 +16,7 @@ from tp_mcp.tools.plan_transfer_provider import (
     _classic,
     _native_payload,
     _note_orders,
+    _order,
     _pdf,
     _strength,
 )
@@ -466,3 +467,13 @@ async def test_pdf_order_preserves_attachment_array_independent_of_parent_order(
     assert (await gateway.read_item(request, items[0], "1801", "1701"))["order"] == 0
     target["attachments"].reverse()
     assert (await gateway.read_item(request, items[0], "1801", "1701"))["order"] == 1
+
+
+def test_missing_order_on_day_uses_stable_default():
+    assert _order({"workoutId": 501}) == 0
+    assert _order({"id": 601, "sortOrder": 2}) == 2
+    assert _order({"workoutId": 501, "orderOnDay": 3, "sortOrder": 2}) == 3
+    with pytest.raises(TransferError):
+        _order({"title": "Missing ID"})
+    with pytest.raises(TransferError):
+        _order({"workoutId": 501, "orderOnDay": -1})
