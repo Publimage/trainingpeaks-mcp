@@ -809,11 +809,13 @@ def _template_workout_payload(
 async def tp_schedule_library_workout(
     library_id: str,
     item_id: str,
-    date: str,
+    date: str = "",
     athletes: list[str] | None = None,
     native_strength: bool = False,
     dry_run: bool = False,
     plan_id: int | None = None,
+    week: int | None = None,
+    weekday: int | None = None,
 ) -> dict[str, Any]:
     """Schedule a library template to a calendar date.
 
@@ -850,7 +852,8 @@ async def tp_schedule_library_workout(
     try:
         from datetime import date as date_type
 
-        date_type.fromisoformat(date)
+        if plan_id is None:
+            date_type.fromisoformat(date)
     except ValueError:
         return {
             "isError": True,
@@ -860,10 +863,11 @@ async def tp_schedule_library_workout(
 
     if plan_id is not None and (
         type(plan_id) is not int or plan_id <= 0 or not native_strength
-        or athletes is not None or athlete_override.get() is not None
+        or athletes is not None or athlete_override.get() is not None or date
+        or type(week) is not int or week < 1 or type(weekday) is not int or not 0 <= weekday <= 6
     ):
         return {"isError": True, "error_code": "VALIDATION_ERROR",
-                "message": "A Training Plan requires native_strength and no athlete target."}
+                "message": "Use native_strength, week and weekday for Training Plans. Calendar dates are for athlete targets."}
 
     if native_strength and athletes is not None:
         return {"isError": True, "error_code": "VALIDATION_ERROR",
@@ -904,7 +908,7 @@ async def tp_schedule_library_workout(
         if native_strength:
             return await schedule_native_strength_template(
                 client, int(lib_validated.workout_id), int(item_validated.workout_id),
-                athlete_id, date, dry_run, plan_id,
+                athlete_id, date, dry_run, plan_id, week, weekday,
             )
         if dry_run:
             return {"isError": True, "error_code": "VALIDATION_ERROR",
