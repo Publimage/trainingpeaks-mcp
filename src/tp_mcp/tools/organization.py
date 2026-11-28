@@ -19,6 +19,8 @@ from __future__ import annotations
 from typing import Any
 import asyncio
 import copy
+from datetime import date as calendar_date
+from datetime import timedelta
 
 import httpx
 
@@ -826,12 +828,26 @@ def _prescribed_blocks(value: Any) -> Any:
 
 
 async def schedule_native_strength_template(
-    client: TPClient, library_id: int, item_id: int, athlete_id: int, date: str, dry_run: bool,
+    client: TPClient, library_id: int, item_id: int, athlete_id: int | None, date: str, dry_run: bool,
+    plan_id: int | None = None,
 ) -> dict[str, Any]:
     http, headers, err = await _native_session(client)
     if err or http is None or headers is None:
         return err or _error("AUTH_INVALID", "Native library session unavailable.")
     root = STRENGTH_API_BASE + "/rx/activity/v1"
+    destination_id = athlete_id
+    list_url = f"{root}/workouts/calendar/{athlete_id}/{date}/{date}"
+    write_url = f"{root}/libraryContent/workoutLibrary/applyToCalendar"
+    if plan_id is not None:
+        plan = await client.get(f"/plans/v1/plans/{plan_id}")
+        metadata = plan.data if not plan.is_error and isinstance(plan.data, dict) else {}
+        destination_id = metadata.get("planPersonId")
+        if str(metadata.get("planId")) != str(plan_id) or not str(destination_id).isdigit():
+            await http.aclose()
+            return _error("PLAN_UNAVAILABLE", "Could not verify the Training Plan identity.")
+        end = calendar_date.fromisoformat(date) + timedelta(days=1)
+        list_url = f"{root}/plans/{plan_id}/workouts/{date}/{end}"
+        write_url = f"{root}/plans/{plan_id}/workouts/applyFromLibraryItem"
     async with http:
         rows, err = await _read_native_items_http(http, headers, library_id)
         if err:
@@ -845,19 +861,20 @@ async def schedule_native_strength_template(
         if source.get("workoutType") != "StructuredStrength" or not source.get("blocks") or not title:
             return _error("UNSUPPORTED_TEMPLATE", "The template is missing its native Strength prescription.")
         try:
-            calendar = await http.get(f"{root}/workouts/calendar/{athlete_id}/{date}/{date}", headers=headers)
+            calendar = await http.get(list_url, headers=headers)
             items = calendar.json() if calendar.status_code == 200 else None
             items = items.get("data") if isinstance(items, dict) else items
             if not isinstance(items, list):
                 return _error("PREFLIGHT_UNAVAILABLE", "Could not verify the destination calendar.")
-            if any(row.get("title") == title for row in items if isinstance(row, dict)):
+            if any(row.get("title") == title and str(row.get("prescribedDate") or date)[:10] == date
+                   for row in items if isinstance(row, dict)):
                 return _error("ALREADY_EXISTS_IN_TARGET", "A Strength workout with this title already exists.")
             result = {"library_id": library_id, "item_id": item_id, "athlete_id": athlete_id,
-                      "date": date, "title": title, "dry_run": dry_run}
+                      "plan_id": plan_id, "date": date, "title": title, "dry_run": dry_run}
             if dry_run:
                 return result
-            response = await http.post(f"{root}/libraryContent/workoutLibrary/applyToCalendar", headers=headers, json={
-                "calendarId": athlete_id, "workoutLibraryItemId": item_id, "prescribedDate": date,
+            response = await http.post(write_url, headers=headers, json={
+                "calendarId": destination_id, "workoutLibraryItemId": item_id, "prescribedDate": date,
                 "prescribedStartTime": None, "orderOnDay": None,
             })
             created = response.json().get("data") if response.is_success else None
@@ -869,7 +886,7 @@ async def schedule_native_strength_template(
         except (httpx.RequestError, ValueError, AttributeError):
             return _error("COPY_UNVERIFIED", "Check destination before retrying the native copy.")
         if not isinstance(persisted, dict) or (
-            str(persisted.get("calendarId")) != str(athlete_id)
+            str(persisted.get("calendarId")) != str(destination_id)
             or str(persisted.get("prescribedDate"))[:10] != date
             or persisted.get("workoutType") != "StructuredStrength"
             or persisted.get("title") != title
