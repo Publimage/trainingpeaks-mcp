@@ -1694,6 +1694,8 @@ TOOLS = [
                 "library_id": {"type": "string"},
                 "item_id": {"type": "string"},
                 "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "native_strength": {"type": "boolean", "description": "Use the native Strength template."},
+                "dry_run": {"type": "boolean", "description": "Preview a native Strength copy without saving."},
                 "athletes": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -2920,7 +2922,8 @@ async def _h_update_lib_item(args):
 async def _h_schedule_lib(args):
     return await tp_schedule_library_workout(
         library_id=args["library_id"], item_id=args["item_id"], date=args["date"],
-        athletes=args.get("athletes"),
+        athletes=args.get("athletes"), native_strength=args.get("native_strength", False),
+        dry_run=args.get("dry_run", False),
     )
 
 
