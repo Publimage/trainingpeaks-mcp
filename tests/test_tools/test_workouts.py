@@ -781,3 +781,18 @@ class TestTpPairWorkout:
 
         assert result["isError"] is True
         assert result["error_code"] == "API_ERROR"
+
+
+@pytest.mark.parametrize("target_date", [None, ""])
+async def test_copy_native_strength_to_library_never_passes_a_date(target_date):
+    from tp_mcp.tools.workouts import tp_copy_workout
+
+    with (
+        patch("tp_mcp.tools.workouts.TPClient"),
+        patch("tp_mcp.tools.organization.copy_native_strength_to_library", new_callable=AsyncMock) as copy,
+    ):
+        copy.return_value = {"dry_run": True}
+        result = await tp_copy_workout("41795187", target_date=target_date, library_id=3965169,
+                                       source_plan_id=684543, dry_run=True)
+    assert result == {"dry_run": True}
+    assert copy.await_args.args[1:] == (41795187, 3965169, None, True, 684543)
