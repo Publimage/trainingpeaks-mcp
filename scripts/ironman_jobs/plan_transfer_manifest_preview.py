@@ -38,7 +38,10 @@ async def main() -> int:
     result = await tp_copy_training_plan_to_athlete(
         plan_id=m["source_plan_id"], athlete_id=m["athlete_id"],
         start_date=m["start_date"], request_id=m["request_id"],
-        visible_through=m.get("visible_through"), execute=False,
+        visible_through=m.get("visible_through"),
+        protected_notes=m.get("protected_notes", []),
+        protected_events=m.get("protected_events", []),
+        execute=False,
     )
     output = {
         "stage": "PLAN_TRANSFER_MANIFEST_PREVIEW",

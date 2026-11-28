@@ -31,6 +31,10 @@ class TransferRequest:
     start_date: str
     visible_through: str | None = None
     expected_source_digest: str | None = None
+    # Explicitly verified unrelated native notes/events retained in the athlete calendar.
+    # These are never created, deleted or treated as copied source objects.
+    protected_notes: tuple[dict[str, Any], ...] = ()
+    protected_events: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,35 @@ def _request(request: TransferRequest) -> None:
               and re.fullmatch(r"[0-9a-f]{64}", request.expected_source_digest) is not None,
               "INVALID_DIGEST", "Expected source digest must be SHA256.")
 
+    for kind, group, required in (
+        ("NOTE", request.protected_notes, {"id", "date", "title", "description", "is_hidden"}),
+        ("EVENT", request.protected_events,
+         {"id", "date", "name", "event_type", "priority", "is_hidden", "distance"}),
+    ):
+        _need(type(group) is tuple and len(group) <= 25,
+              "INVALID_PROTECTED_OBJECTS", "Protected object inventory must be a bounded tuple.")
+        seen: set[int] = set()
+        for item in group:
+            _need(type(item) is dict and set(item) == required,
+                  "INVALID_PROTECTED_OBJECTS", "Protected object metadata is incomplete or ambiguous.")
+            identity = item.get("id")
+            _need(type(identity) is int and identity > 0 and identity not in seen,
+                  "INVALID_PROTECTED_OBJECTS", "Protected identities must be unique positive integers.")
+            seen.add(identity)
+            _day(item["date"])
+            label = "title" if kind == "NOTE" else "name"
+            _need(type(item[label]) is str and bool(item[label].strip())
+                  and type(item["is_hidden"]) is bool,
+                  "INVALID_PROTECTED_OBJECTS", "Protected object title or visibility is invalid.")
+            if kind == "NOTE":
+                _need(type(item["description"]) is str,
+                      "INVALID_PROTECTED_OBJECTS", "Protected note text is invalid.")
+            else:
+                _need(type(item["event_type"]) is str and bool(item["event_type"].strip())
+                      and type(item["priority"]) is str and bool(item["priority"].strip())
+                      and type(item["distance"]) in (int, float) and item["distance"] > 0,
+                      "INVALID_PROTECTED_OBJECTS", "Protected event identity is invalid.")
+
 
 def _key(item: TransferItem) -> str:
     return f"{item.kind}:{item.source_id}"
@@ -155,6 +188,11 @@ def _snapshot(request: TransferRequest, snapshot: PlanSnapshot) -> list[Transfer
               "INVALID_SOURCE", "Source content or order is malformed.")
         _json(item.content)
         _schedule(request, item)
+    start = _day(request.start_date)
+    end = start + timedelta(days=snapshot.day_count)
+    for protected in (*request.protected_notes, *request.protected_events):
+        _need(start <= _day(protected["date"]) < end, "PROTECTED_DATE_OUTSIDE_RANGE",
+              "Protected calendar item is outside the plan date window.")
     notes = {item.source_id: item for item in snapshot.items if item.kind == "note"}
     for item in snapshot.items:
         if item.kind == "attachment":
@@ -367,8 +405,11 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
         _need(snapshot.digest == request.expected_source_digest, "SOURCE_CHANGED", "Source changed since preview.")
         progress["snapshot"] = snapshot
         path = directory / f"{request_hash}.json"
-        binding = {"request": asdict(request), "source_fingerprint": _sha(asdict(snapshot)),
-                   "day_count": snapshot.day_count}
+        # Journals are JSON on disk: normalize tuple/list fields before comparing
+        # an existing receipt with its in-memory request on safe replay.
+        binding = json.loads(_json({"request": asdict(request),
+                                    "source_fingerprint": _sha(asdict(snapshot)),
+                                    "day_count": snapshot.day_count}))
         if path.exists() or path.is_symlink():
             journal = _read_journal(path)
             _need(journal.get("binding") == binding,

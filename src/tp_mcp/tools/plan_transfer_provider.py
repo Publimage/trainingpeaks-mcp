@@ -133,6 +133,63 @@ def _note_owner(row: dict[str, Any], owner: int, *, source: bool) -> None:
     _need(row.get(key) is None or row[key] == owner, "NOTE_CALENDAR_IDENTITY_MISMATCH")
 
 
+
+def _verify_protected_events(request: TransferRequest, events: list[dict[str, Any]]) -> None:
+    """Fail closed unless every existing event matches an explicit protected record."""
+    # Preserve existing fail-closed behaviour for callers without an allowlist.
+    if not request.protected_events:
+        _need(not events, "UNSUPPORTED_TARGET_EVENTS")
+        return
+    expected = {str(entry["id"]): entry for entry in request.protected_events}
+    _need(len(events) == len(expected), "UNRECOGNIZED_TARGET_EVENTS")
+    seen: set[str] = set()
+    for row in events:
+        eid = _identity(row, "id")
+        _need(eid in expected and eid not in seen, "UNRECOGNIZED_TARGET_EVENTS")
+        spec = expected[eid]
+        _need(row.get("personId") == request.athlete_id
+              and str(_day(row.get("eventDate"))) == spec["date"]
+              and row.get("name") == spec["name"]
+              and row.get("eventType") == spec["event_type"]
+              and row.get("atpPriority") == spec["priority"]
+              and row.get("isHidden") is spec["is_hidden"]
+              and type(row.get("distance")) in (int, float)
+              and abs(row["distance"] - spec["distance"]) < 1e-8,
+              "PROTECTED_EVENT_DRIFT")
+        seen.add(eid)
+    _need(seen == set(expected), "PROTECTED_EVENT_MISSING")
+
+
+def _exclude_protected_notes(
+    request: TransferRequest, notes: list[dict[str, Any]], start: date, end: date,
+) -> list[dict[str, Any]]:
+    """Verify preserved countdown notes; return only notes from the copied source."""
+    expected = {
+        str(entry["id"]): entry for entry in request.protected_notes
+        if start <= _day(entry["date"]) <= end
+    }
+    seen: set[str] = set()
+    transferable: list[dict[str, Any]] = []
+    for row in notes:
+        _note_owner(row, request.athlete_id, source=False)
+        nid = _identity(row, "id", "calendarNoteId", "noteId")
+        if nid not in expected:
+            transferable.append(row)
+            continue
+        _need(nid not in seen, "DUPLICATE_PROTECTED_NOTE")
+        spec = expected[nid]
+        _need(str(_day(row.get("noteDate"))) == spec["date"]
+              and row.get("title") == spec["title"]
+              and (row.get("description") or "") == spec["description"]
+              and _hidden(row) is spec["is_hidden"]
+              and not row.get("attachments")
+              and not row.get("commentCount"),
+              "PROTECTED_NOTE_DRIFT")
+        seen.add(nid)
+    _need(seen == set(expected), "PROTECTED_NOTE_MISSING")
+    return transferable
+
+
 def _hidden(row: dict[str, Any]) -> bool:
     value = row.get("isHidden")
     _need(type(value) is bool, "VISIBILITY_NOT_READABLE")
@@ -440,7 +497,7 @@ class TrainingPeaksTransferGateway:
         events = _rows(await self._get(
             f"/fitness/v6/athletes/{request.athlete_id}/events/{start}/{end}", list),
             "TARGET_EVENT_INVENTORY_INVALID")
-        _need(not events, "UNSUPPORTED_TARGET_EVENTS")
+        _verify_protected_events(request, events)
         rows: list[dict[str, Any]] = []
         cursor = start
         while cursor <= end:
@@ -478,8 +535,9 @@ class TrainingPeaksTransferGateway:
         notes = _rows(await self._get(
             f"/fitness/v2/athletes/{request.athlete_id}/calendarNote/{start}/{end}", list),
             "TARGET_NOTE_INVENTORY_INVALID")
-        note_orders = _note_orders(notes)
-        for row in notes:
+        remaining_notes = _exclude_protected_notes(request, notes, start, end)
+        note_orders = _note_orders(remaining_notes)
+        for row in remaining_notes:
             _note_owner(row, request.athlete_id, source=False)
             nid, day = _identity(row, "id", "calendarNoteId", "noteId"), _day(row.get("noteDate"))
             _need(start <= day <= end, "TARGET_RANGE_DRIFT")
@@ -529,7 +587,8 @@ class TrainingPeaksTransferGateway:
             "TARGET_NOTE_INVENTORY_INVALID")
         for row in day_notes:
             _note_owner(row, request.athlete_id, source=False)
-        orders = _note_orders(day_notes)
+        remaining_notes = _exclude_protected_notes(request, day_notes, _day(day), _day(day))
+        orders = _note_orders(remaining_notes)
         _need(nid in orders, "TARGET_NOTE_IDENTITY_MISMATCH")
         base = {"kind": item.kind, "id": target_id, "date": day,
                 "order": orders[nid], "hidden": _hidden(note)}

@@ -25,6 +25,8 @@ async def tp_copy_training_plan_to_athlete(
     request_id: str,
     visible_through: str | None = None,
     expected_source_digest: str | None = None,
+    protected_notes: list[dict[str, Any]] | None = None,
+    protected_events: list[dict[str, Any]] | None = None,
     execute: bool = False,
 ) -> dict[str, Any]:
     """Preview, execute or resume a complete plan copy using the same request ID.
@@ -45,6 +47,8 @@ async def tp_copy_training_plan_to_athlete(
         start_date=start_date,
         visible_through=visible_through,
         expected_source_digest=expected_source_digest,
+        protected_notes=tuple(protected_notes or ()),
+        protected_events=tuple(protected_events or ()),
     )
     try:
         async with TrainingPeaksTransferGateway() as gateway:

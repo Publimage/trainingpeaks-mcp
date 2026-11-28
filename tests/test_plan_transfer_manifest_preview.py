@@ -31,5 +31,8 @@ async def test_preview_only_and_correct_target(monkeypatch, capsys):
     assert await preview.main() == 0
     assert args["athlete_id"] == 4480273 and args["plan_id"] == 685173
     assert args["execute"] is False
+    assert len(args["protected_notes"]) == 6
+    assert len(args["protected_events"]) == 1
+    assert args["protected_events"][0]["id"] == 41281972
     printed = json.loads(capsys.readouterr().out)
     assert printed["provider_writes"] == 0 and printed["collision_count"] == 1
