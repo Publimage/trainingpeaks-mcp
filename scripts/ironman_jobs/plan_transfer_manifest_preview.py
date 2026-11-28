@@ -25,7 +25,7 @@ def _manifest() -> dict:
         or not isinstance(manifest.get("start_date"), str)
         or not isinstance(manifest.get("request_id"), str)
         or len(manifest["request_id"]) < 8
-        or manifest.get("operation") != "PREVIEW_ONLY"
+        or manifest.get("operation") not in {"PREVIEW_ONLY", "EXECUTE_BATCH"}
     ):
         raise ValueError("REVIEWED_MANIFEST_INVALID")
     return manifest
@@ -41,6 +41,7 @@ async def main() -> int:
         visible_through=m.get("visible_through"),
         protected_notes=m.get("protected_notes", []),
         protected_events=m.get("protected_events", []),
+        batch_limit=m.get("batch_limit"),
         execute=False,
     )
     output = {
