@@ -105,6 +105,7 @@ from tp_mcp.tools.strength import (
     tp_get_strength_summary,
     tp_get_strength_workout,
     tp_get_strength_workouts,
+    tp_save_custom_exercise,
     tp_search_exercises,
     tp_update_strength_workout,
 )
@@ -238,6 +239,7 @@ __all__ = [
     "tp_update_workout",
     "tp_upload_workout_file",
     "tp_validate_structure",
+    "tp_save_custom_exercise",
     "tp_search_exercises",
     "tp_batch_add_intermediate_strength",
     "tp_batch_add_beginner_strength",
