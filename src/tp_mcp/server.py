@@ -1698,7 +1698,9 @@ TOOLS = [
             "properties": {
                 "library_id": {"type": "string"},
                 "item_id": {"type": "string"},
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "date": {"type": "string", "description": "YYYY-MM-DD for athlete calendar only."},
+                "week": {"type": "integer", "minimum": 1, "description": "Relative plan week."},
+                "weekday": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Monday=0."},
                 "plan_id": {"type": "integer", "description": "Target plan for a native Strength copy."},
                 "native_strength": {"type": "boolean", "description": "Use the native Strength template."},
                 "dry_run": {"type": "boolean", "description": "Preview a native Strength copy without saving."},
@@ -1713,7 +1715,7 @@ TOOLS = [
                     ),
                 },
             },
-            "required": ["library_id", "item_id", "date"],
+            "required": ["library_id", "item_id"],
         },
     ),
     Tool(
@@ -2928,9 +2930,10 @@ async def _h_update_lib_item(args):
 @_handler("tp_schedule_library_workout")
 async def _h_schedule_lib(args):
     return await tp_schedule_library_workout(
-        library_id=args["library_id"], item_id=args["item_id"], date=args["date"],
+        library_id=args["library_id"], item_id=args["item_id"], date=args.get("date", ""),
         athletes=args.get("athletes"), native_strength=args.get("native_strength", False),
         dry_run=args.get("dry_run", False), plan_id=args.get("plan_id"),
+        week=args.get("week"), weekday=args.get("weekday"),
     )
 
 
