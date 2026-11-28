@@ -35,6 +35,7 @@ class TransferRequest:
     # These are never created, deleted or treated as copied source objects.
     protected_notes: tuple[dict[str, Any], ...] = ()
     protected_events: tuple[dict[str, Any], ...] = ()
+    batch_limit: int | None = None  # Maximum new creations in one controlled execution
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,9 @@ def _request(request: TransferRequest) -> None:
               and re.fullmatch(r"[0-9a-f]{64}", request.expected_source_digest) is not None,
               "INVALID_DIGEST", "Expected source digest must be SHA256.")
 
+    if request.batch_limit is not None:
+        _need(type(request.batch_limit) is int and 1 <= request.batch_limit <= 50,
+              "INVALID_BATCH_LIMIT", "Batch limit must be an integer from 1 to 50.")
     for kind, group, required in (
         ("NOTE", request.protected_notes, {"id", "date", "title", "description", "is_hidden"}),
         ("EVENT", request.protected_events,
@@ -437,6 +441,18 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
                 if entry["state"] == "VERIFIED":
                     _id(entry.get("target_id"))
                     continue
+            # A controlled batch stops at a verified boundary, never mid-POST.
+            if entry is None and request.batch_limit is not None and created >= request.batch_limit:
+                rows = await _inventory(request, snapshot, gateway)
+                _accounted(request, items, rows, entries)
+                _need(await gateway.verify_source(snapshot) is True, "SOURCE_CHANGED",
+                      "Source changed during the partial transfer.")
+                journal["state"] = "PARTIAL_VERIFIED"
+                _persist(path, journal)
+                return _summary(request, snapshot, "PARTIAL_VERIFIED", journal,
+                                create_calls_this_run=created, verified_ids_count=len(entries),
+                                remaining_items=len(items) - len(entries),
+                                next_step="Resume exactly this request ID and source digest; do not create a new transfer.")
             _accounted(request, items, rows, entries, allow_new=entry is not None)
             parent = _parent(item, entries)
             if entry is None:
