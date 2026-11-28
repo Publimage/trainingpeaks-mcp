@@ -365,9 +365,12 @@ TOOLS = [
             "properties": {
                 "workout_id": {"type": "string", "description": "Source workout ID"},
                 "target_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "library_id": {"type": "integer", "description": "Native Strength destination library."},
+                "source_plan_id": {"type": "integer", "description": "Source plan for native library copy."},
+                "dry_run": {"type": "boolean", "description": "Preview native library copy."},
                 "title": {"type": "string", "description": "Optional title override"},
             },
-            "required": ["workout_id", "target_date"],
+            "required": ["workout_id"],
         },
     ),
     Tool(
@@ -2382,8 +2385,9 @@ async def _h_delete_workout(args): return await tp_delete_workout(workout_id=arg
 @_handler("tp_copy_workout")
 async def _h_copy_workout(args):
     return await tp_copy_workout(
-        workout_id=args["workout_id"], target_date=args["target_date"],
-        title=args.get("title"),
+        workout_id=args["workout_id"], target_date=args.get("target_date"),
+        title=args.get("title"), library_id=args.get("library_id"),
+        source_plan_id=args.get("source_plan_id"), dry_run=args.get("dry_run", False),
     )
 
 @_handler("tp_reorder_workouts")
