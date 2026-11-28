@@ -615,7 +615,7 @@ async def test_schedule_native_strength_plan_copies_and_reads_back_prescription(
     workout = {"workoutType": "StructuredStrength", "title": "LAB Strength",
                "blocks": [{"prescriptions": [{"exercise": {"id": "701909"}}]}]}
     client = AsyncMock()
-    client.get.return_value = APIResponse(success=True, data={"planId": 22, "planPersonId": 77})
+    client.get.return_value = APIResponse(success=True, data={"planId": 22, "planPersonId": 77, "startDate": "2027-08-02"})
     http = AsyncMock()
     saved = dict(workout, id="91", calendarId=77, prescribedDate="2027-08-05")
     http.get.side_effect = [
@@ -625,8 +625,9 @@ async def test_schedule_native_strength_plan_copies_and_reads_back_prescription(
     ]
     http.post.return_value = Mock(is_success=True, json=lambda: {"data": {"id": "91"}})
     with patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)):
-        result = await schedule_native_strength_template(client, 11, 42, None, "2027-08-05", False, 22)
+        result = await schedule_native_strength_template(client, 11, 42, None, "", False, 22, 1, 3)
     assert result["verified"] is True
+    assert result["week"] == 1 and result["weekday"] == 3 and "date" not in result
     assert http.post.await_args.args[0].endswith("/plans/22/workouts/applyFromLibraryItem")
     assert http.post.await_args.kwargs["json"]["calendarId"] == 77
 
