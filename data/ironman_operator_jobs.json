@@ -2391,7 +2391,7 @@
       "name": "complete_plan_transfer_lab_preview",
       "mode": "READ_ONLY",
       "owner_id": 2116886,
-      "scope": "trainingpeaks:plan:689369:test-athlete:941614:2028-01-03:complete-copy-readonly",
+      "scope": "trainingpeaks:plan:689369:test-athlete:941614:2029-01-08:complete-copy-readonly",
       "script": "scripts/ironman_jobs/complete_plan_transfer_lab_preview.py",
       "test": "tests/test_complete_plan_transfer_lab.py"
     },
@@ -2399,7 +2399,7 @@
       "name": "complete_plan_transfer_lab_execute",
       "mode": "GUARDED_WRITE",
       "owner_id": 2116886,
-      "scope": "trainingpeaks:lab-athlete:941614:2028-01-03..2028-02-27:copy-plan-689369:complete-transfer-v1",
+      "scope": "trainingpeaks:lab-athlete:941614:2029-01-08..2029-03-04:copy-plan-689369:complete-transfer-v2",
       "script": "scripts/ironman_jobs/complete_plan_transfer_lab_execute.py",
       "test": "tests/test_complete_plan_transfer_lab.py"
     },

@@ -32,11 +32,11 @@ from tp_mcp.tools.plan_transfer_provider import TrainingPeaksTransferGateway
 SOURCE_PLAN_ID = 689369
 ATHLETE_ID = 941614
 ATHLETE_NAME = "Piattaforma TEST"
-START_DATE = "2028-01-03"
-VISIBLE_THROUGH = "2028-01-16"
-REQUEST_ID = "complete-plan-transfer-winter-test-v1"
+START_DATE = "2029-01-08"
+VISIBLE_THROUGH = "2029-01-21"
+REQUEST_ID = "complete-plan-transfer-winter-test-v2"
 DAY_COUNT = 56
-OUTSIDE_WINDOWS = (("2027-12-27", "2028-01-02"), ("2028-02-28", "2028-03-05"))
+OUTSIDE_WINDOWS = (("2029-01-01", "2029-01-07"), ("2029-03-05", "2029-03-11"))
 RECEIPT_SCHEMA = "COMPLETE_PLAN_TRANSFER_LAB_V1"
 
 
@@ -152,7 +152,7 @@ this check does not download PDFs belonging to unrelated outside-range notes.
 
 
 def _receipt_path() -> Path:
-    return _state_directory() / "lab-acceptance" / "winter-test-v1.json"
+    return _state_directory() / "lab-acceptance" / "winter-test-v2.json"
 
 
 def _read_receipt() -> dict[str, Any] | None:

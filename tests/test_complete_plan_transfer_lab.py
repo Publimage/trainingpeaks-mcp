@@ -97,7 +97,7 @@ async def test_preview_is_read_only_fixed_scope_and_has_no_receipt(memory, capsy
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field,value", [("athlete_id", 1234), ("source_plan_id", 1234),
-                                         ("start_date", "2028-01-04"), ("request_id", "different"),
+                                         ("start_date", "2029-01-09"), ("request_id", "different"),
                                          ("visible_through", None)])
 async def test_lab_rejects_any_changed_target_before_provider_read(memory, field, value):
     async with lab.LabGateway() as gateway:
@@ -227,8 +227,8 @@ async def test_outside_fingerprint_reads_native_detail_and_detects_changed_block
             assert method == "GET"
             self.routes.append((method, path))
             if "/calendar/" in path:
-                return [{"id": 77}] if "/2027-12-27/" in path else []
-            return {"id": 77, "calendarId": lab.ATHLETE_ID, "prescribedDate": "2027-12-28",
+                return [{"id": 77}] if "/2029-01-01/" in path else []
+            return {"id": 77, "calendarId": lab.ATHLETE_ID, "prescribedDate": "2029-01-02",
                     "blocks": [{"reps": self.reps}]}
 
     reader = Reader()
@@ -237,7 +237,7 @@ async def test_outside_fingerprint_reads_native_detail_and_detects_changed_block
     second = await REAL_OUTSIDE_DIGEST(reader)
     assert first != second
     assert ("GET", "/rx/activity/v1/workouts/77") in reader.routes
-    assert any("/2028-02-28/2028-03-06" in path for _, path in reader.routes)
+    assert any("/2029-03-05/2029-03-12" in path for _, path in reader.routes)
 
 
 @pytest.mark.parametrize("stage", ["preview", "execute", "verify"])
