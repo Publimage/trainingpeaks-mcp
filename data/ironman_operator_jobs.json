@@ -2386,6 +2386,30 @@
       "scope": "trainingpeaks:athlete:6757136:delete-four-owned-exercise-video-comments-322550499-322550519",
       "script": "scripts/ironman_jobs/reviewed_workout_comment_cleanup.py",
       "test": "tests/test_reviewed_workout_comment_cleanup.py"
+    },
+    {
+      "name": "complete_plan_transfer_lab_preview",
+      "mode": "READ_ONLY",
+      "owner_id": 2116886,
+      "scope": "trainingpeaks:plan:689369:test-athlete:941614:2029-01-08:complete-copy-readonly",
+      "script": "scripts/ironman_jobs/complete_plan_transfer_lab_preview.py",
+      "test": "tests/test_complete_plan_transfer_lab.py"
+    },
+    {
+      "name": "complete_plan_transfer_lab_execute",
+      "mode": "GUARDED_WRITE",
+      "owner_id": 2116886,
+      "scope": "trainingpeaks:lab-athlete:941614:2029-01-08..2029-03-04:copy-plan-689369:complete-transfer-v2",
+      "script": "scripts/ironman_jobs/complete_plan_transfer_lab_execute.py",
+      "test": "tests/test_complete_plan_transfer_lab.py"
+    },
+    {
+      "name": "complete_plan_transfer_lab_verify",
+      "mode": "READ_ONLY",
+      "owner_id": 2116886,
+      "scope": "trainingpeaks:lab-athlete:941614:complete-copy-replay-readonly",
+      "script": "scripts/ironman_jobs/complete_plan_transfer_lab_verify.py",
+      "test": "tests/test_complete_plan_transfer_lab.py"
     }
   ]
 }
