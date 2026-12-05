@@ -206,3 +206,25 @@ def test_canonical_swim_video_and_approved_beginner_variant_both_pass():
     assert item["source_resource_uid"] == "RES-SWIM-FIST"
     assert item["approved_product_ids"] == ["IM-INTERMEDIATE-24W"]
     assert item["alternative_approved_urls"][0]["source_doc_id"]
+
+
+@pytest.mark.parametrize("surface", ["athlete-calendar:create", "library", "plan", "publisher"])
+def test_ordinary_strides_do_not_require_video(surface):
+    report = assert_exercise_media_ready(
+        "6 x 20 secondi allunghi fluidi, RPE 6, recupero 40 secondi.",
+        sport="run", surface=surface,
+        structure={"structure": [{"steps": [{"name": "Strides"}]}]},
+    )
+    assert report["status"] == "PASS"
+    assert "RUN_STRIDES" in report["matched_uids"]
+
+
+def test_strides_exemption_preserves_real_drill_video_requirement():
+    result = audit_exercise_media(
+        "6 x 20 secondi allunghi e 2 x 15 m A-March.",
+        sport="run", surface="athlete-calendar:create",
+        prescribed_uids=["RUN_STRIDES", "RUN_A_MARCH"],
+    )
+    assert result["status"] == "BLOCK_RELEASE"
+    assert "MEDIA_APPROVED_VIDEO_MISSING:RUN_A_MARCH" in result["issues"]
+    assert "MEDIA_APPROVED_VIDEO_MISSING:RUN_STRIDES" not in result["issues"]
