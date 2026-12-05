@@ -584,3 +584,74 @@ class TestLibraryPlannedDistance:
             )
         assert result["error_code"] == "VALIDATION_ERROR"
         client.post.assert_not_called()
+
+
+async def test_native_strength_library_lists_native_copy_ids():
+    rows = [
+        {"id": "550", "title": "Strength", "workout": {
+            "workoutType": "StructuredStrength", "blocks": [{"blockType": "Circuit"}],
+        }},
+        {"id": "551", "workout": {"workoutType": "StructuredBike"}},
+    ]
+    with (
+        patch("tp_mcp.tools.library.TPClient") as factory,
+        patch("tp_mcp.tools.organization._native_session", return_value=(AsyncMock(), {}, None)),
+        patch("tp_mcp.tools.organization._read_native_items_http", return_value=(rows, None)) as read,
+    ):
+        result = await tp_get_library_items("3890637", native_strength=True)
+    assert result == {"library_id": "3890637", "count": 1, "items": [{
+        "item_id": "550", "title": "Strength", "workout_type": "StructuredStrength",
+        "instructions": None, "block_count": 1,
+    }]}
+    assert read.await_args.args[-1] == 3890637
+    factory.return_value.__aenter__.return_value.get.assert_not_called()
+
+
+async def test_schedule_native_strength_plan_copies_and_reads_back_prescription():
+    from unittest.mock import Mock
+
+    from tp_mcp.tools.organization import schedule_native_strength_template
+
+    workout = {"workoutType": "StructuredStrength", "title": "LAB Strength",
+               "blocks": [{"prescriptions": [{"exercise": {"id": "701909"}}]}]}
+    client = AsyncMock()
+    client.get.return_value = APIResponse(success=True, data={"planId": 22, "planPersonId": 77, "startDate": "2027-08-02"})
+    http = AsyncMock()
+    saved = dict(workout, id="91", calendarId=77, prescribedDate="2027-08-05")
+    http.get.side_effect = [
+        Mock(status_code=200, json=lambda: {"data": [{"id": 42, "workout": workout}]}),
+        Mock(status_code=200, json=lambda: {"data": []}),
+        Mock(status_code=200, json=lambda: {"data": saved}),
+    ]
+    http.post.return_value = Mock(is_success=True, json=lambda: {"data": {"id": "91"}})
+    with patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)):
+        result = await schedule_native_strength_template(client, 11, 42, None, "", False, 22, 1, 3)
+    assert result["verified"] is True
+    assert result["week"] == 1 and result["weekday"] == 3 and "date" not in result
+    assert http.post.await_args.args[0].endswith("/plans/22/workouts/applyFromLibraryItem")
+    assert http.post.await_args.kwargs["json"]["calendarId"] == 77
+
+
+async def test_copy_native_to_library_checks_source_and_preserves_exercise():
+    from unittest.mock import Mock
+
+    from tp_mcp.tools.organization import copy_native_strength_to_library
+
+    client = AsyncMock()
+    client._get_user_data.return_value = {"personId": 7}
+    client.ensure_athlete_id.return_value = 77
+    client.get.return_value = APIResponse(success=True, data=[{"exerciseLibraryId": 11, "ownerId": 7}])
+    http = AsyncMock()
+    workout = {"workoutType": "StructuredStrength", "title": "LAB Strength", "calendarId": 77,
+               "blocks": [{"prescriptions": [{"exercise": {"id": "701909"}}]}]}
+    item = {"id": 42, "title": workout["title"], "workout": workout}
+    http.get.side_effect = [
+        Mock(status_code=200, json=lambda: {"data": workout}),
+        Mock(status_code=200, json=lambda: {"data": []}),
+        Mock(status_code=200, json=lambda: {"data": [item]}),
+    ]
+    http.post.return_value = Mock(is_success=True)
+    with patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)):
+        result = await copy_native_strength_to_library(client, 91, 11, None, False)
+    assert result["verified"] and result["item_id"] == 42
+    assert http.post.await_args.kwargs["json"]["workoutId"] == 91
