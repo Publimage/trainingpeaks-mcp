@@ -88,7 +88,7 @@ def memory(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_preview_is_read_only_fixed_scope_and_has_no_receipt(memory, capsys):
     result = await lab.run_preview()
-    assert result["status"] == "PREVIEW" and result["counts"] == lab.COUNTS
+    assert result["status"] == "PREVIEW" and result["counts"] == {"classic": 58, "strength": 16, "note": 9, "attachment": 1}
     assert result["create_attempts"] == 0 and memory.calls == [] and lab._read_receipt() is None
     assert all(request.athlete_id == lab.ATHLETE_ID for request in memory.requests)
     printed = capsys.readouterr().out
@@ -116,10 +116,8 @@ async def test_athlete_name_guard_runs_before_mutation(memory):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["counts", "span"])
-async def test_source_shape_guard_runs_before_mutation(memory, change):
-    memory.snapshot = (replace(memory.snapshot, items=memory.snapshot.items[:-1]) if change == "counts"
-                       else replace(memory.snapshot, day_count=55))
+async def test_source_shape_guard_runs_before_mutation(memory):
+    memory.snapshot = replace(memory.snapshot, day_count=55)
     with pytest.raises(TransferError) as error:
         await lab.run_execute()
     assert error.value.code == "LAB_SOURCE_SHAPE_MISMATCH" and memory.calls == []
@@ -128,7 +126,7 @@ async def test_source_shape_guard_runs_before_mutation(memory, change):
 @pytest.mark.asyncio
 async def test_full_copy_then_read_only_replay_acceptance(memory):
     result = await lab.run_execute()
-    assert result["status"] == "DONE_VERIFIED" and result["counts"] == lab.COUNTS
+    assert result["status"] == "DONE_VERIFIED" and result["counts"] == {"classic": 58, "strength": 16, "note": 9, "attachment": 1}
     assert len(memory.calls) == 84 and result["outside_verified"] and result["source_verified"]
     assert memory.receipt_existed_before_write
     receipt = lab._read_receipt()
@@ -252,3 +250,14 @@ def test_operator_entrypoints_import_and_reject_arbitrary_cli_inputs(stage):
     assert result.returncode == 2
     output = json.loads(result.stdout)
     assert output["error_code"] == "LAB_ARGUMENTS_NOT_ALLOWED"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_attachment_count_and_read_only_replay(memory):
+    memory.snapshot = replace(memory.snapshot, items=[*memory.snapshot.items,
+        TransferItem("attachment", "n0/a2", 0, 1, {"fileName": "second.pdf", "sha256": "e" * 64}, "n0")])
+    result = await lab.run_execute()
+    assert result["status"] == "DONE_VERIFIED" and result["counts"]["attachment"] == 2
+    assert len(memory.calls) == 85
+    replay = await lab.run_verify()
+    assert replay["create_calls_this_run"] == 0 and len(memory.calls) == 85
