@@ -261,7 +261,8 @@ def _remote_read(spec: dict) -> dict:
 class PrivateBridgeReadAdapter:
     """One adapter instance per resource type, shared by all plan/library IDs."""
     def read(self, spec: dict) -> dict:
-        return _remote_read(spec)
+        need(type(spec) is dict and {"kind", "target"} <= spec.keys(), "UNIFIED_SPEC_FIELDS")
+        return _remote_read({"kind": spec["kind"], "target": spec["target"]})
 
     def apply(self, spec: dict) -> None:
         from scripts.ironman_jobs.ironman_unified_changeset_engine import SecurityDenied

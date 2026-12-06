@@ -279,6 +279,36 @@ def test_never_forward_credentials_or_signed_attachment_links():
     assert safe["inner"]["plannedSeconds"]==1800
 
 
+def test_private_bridge_adapter_projects_changeset_item_to_wire_spec(monkeypatch):
+    from io import BytesIO
+
+    from tp_mcp import unified_read_bridge as transport
+
+    wire_spec = spec()
+    change = {
+        **wire_spec,
+        "id": "change-1",
+        "before_sha256": "a" * 64,
+        "depends_on": [],
+        "payload": {"title": "Not part of the read"},
+    }
+    record = {"id": wire_spec["target"]["resource_id"], "title": "Existing workout"}
+    response = BytesIO(json.dumps({
+        "schema": transport.SCHEMA, **wire_spec, "record": record, "trainingpeaks_writes": 0,
+    }).encode())
+    response.status = 200
+
+    class Opener:
+        def open(self, request, timeout):
+            assert json.loads(request.data) == {"spec": wire_spec}
+            return response
+
+    monkeypatch.setattr(transport, "bridge_client_opener", Opener)
+    with pytest.raises(ValueError, match="UNIFIED_SPEC_FIELDS"):
+        validate_spec(change)
+    assert PrivateBridgeReadAdapter().read(change) == record
+
+
 def test_prefect_private_client_rejects_wrong_scope_returned_by_bridge(monkeypatch):
     from tp_mcp import unified_read_bridge as transport
     original=spec()
