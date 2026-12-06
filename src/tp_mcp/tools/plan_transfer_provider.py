@@ -216,6 +216,29 @@ def _classic(row: dict[str, Any], *, source: bool) -> dict[str, Any]:
     return result
 
 
+def _classic_content_equivalent(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
+    """Allow only the observed athlete-side computed velocity (m/s).
+
+    TrainingPeaks may derive velocity from prescribed metres and hours when
+    the source has explicit null. No prescribed field or structure may differ.
+    Never change source normalization/fingerprint or accept a changed explicit
+    speed. Keep other provider transformations strict until independently proven.
+    """
+    if ("velocityPlanned" not in expected or expected["velocityPlanned"] is not None
+            or "velocityPlanned" not in actual):
+        return False
+    distance, hours, velocity = (expected.get("distancePlanned"), expected.get("totalTimePlanned"),
+                                 actual["velocityPlanned"])
+    if not all(type(v) in (int, float) and math.isfinite(v) and v > 0
+               for v in (distance, hours, velocity)):
+        return False
+    if not math.isclose(cast(float, velocity), cast(float, distance) / (cast(float, hours) * 3600),
+                        rel_tol=1e-9, abs_tol=1e-9):
+        return False
+    normalized = {**actual, "velocityPlanned": None}
+    return _json(normalized) == _json(expected)
+
+
 def _strength_blocks(blocks: Any, *, source: bool) -> list[dict[str, Any]]:
     _need(isinstance(blocks, list) and bool(blocks), "STRENGTH_BLOCKS_MISSING")
     result = copy.deepcopy(blocks)
@@ -639,6 +662,9 @@ class TrainingPeaksTransferGateway:
             return _identity({"id": result.data}, "id")
         _need(isinstance(result.data, dict), "PROVIDER_CREATE_UNVERIFIED")
         return _identity(result.data, *ids)
+
+    def content_equivalent(self, item: TransferItem, actual: dict[str, Any]) -> bool:
+        return item.kind == "classic" and _classic_content_equivalent(item.content, actual)
 
     async def verify_source(self, snapshot: PlanSnapshot) -> bool:
         _need(self._request is not None and self._snapshot == snapshot, "PREFLIGHT_REQUIRED")

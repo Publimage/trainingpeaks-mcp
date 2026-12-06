@@ -350,3 +350,27 @@ async def test_readonly_reconciliation_reports_all_fields_without_recreating(tmp
     assert inspected["source_verified"] and inspected["create_calls_this_run"] == 0
     assert len(gateway.calls) == 1
     assert before == {path.name: path.read_bytes() for path in tmp_path.glob("*.json")}
+
+
+@pytest.mark.asyncio
+async def test_resume_existing_returned_id_with_verified_gateway_equivalence(tmp_path):
+    item = TransferItem("classic", "c1", 0, None, {"title": "Swim", "speed": None})
+    gateway = FakeGateway([item])
+    first = await transfer(request(), gateway, tmp_path, execute=True)
+    assert first["status"] == "DONE_VERIFIED"
+    journal = next(tmp_path.glob("*.json"))
+    saved = json.loads(journal.read_text())
+    saved["state"] = "RUNNING"
+    saved["entries"]["classic:c1"]["state"] = "UNCERTAIN"
+    saved["entries"]["classic:c1"]["returned_id"] = "target-1"
+    saved["entries"]["classic:c1"].pop("target_id")
+    journal.write_text(json.dumps(saved))
+    gateway.rows[0]["content"]["speed"] = 0.75
+    gateway.content_equivalent = lambda item, actual: (
+        item.content == {"title": "Swim", "speed": None}
+        and actual == {"title": "Swim", "speed": 0.75})
+    report = await inspect_transfer(request(), gateway, tmp_path)
+    assert report["reconciliation"]["entries"][0]["status"] == "EQUIVALENT_DERIVED"
+    again = await transfer(request(), gateway, tmp_path, execute=True)
+    assert again["status"] == "DONE_VERIFIED" and again["create_calls_this_run"] == 0
+    assert gateway.calls == ["c1"]
