@@ -547,7 +547,8 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
                         try:
                             row = await read_one(request, item, entry["returned_id"], parent)
                             _validate_rows(request, snapshot, [row])
-                            _need(str(row["id"]) == entry["returned_id"] and _matches(request, item, row, parent, gateway),
+                            _need(str(row["id"]) == entry["returned_id"]
+                                  and _matches(request, item, row, parent, gateway),
                                   "READBACK_MISMATCH", "Created object did not match its expected content.")
                             _need(not any((r["kind"], str(r["id"])) == (row["kind"], str(row["id"])) for r in rows),
                                   "DUPLICATE_TARGET", "Provider returned an already existing destination ID.")
