@@ -871,6 +871,10 @@ async def schedule_native_strength_template(
         title = template.get("title") or source.get("title")
         if source.get("workoutType") != "StructuredStrength" or not source.get("blocks") or not title:
             return _error("UNSUPPORTED_TEMPLATE", "The template is missing its native Strength prescription.")
+        if source.get("title") != title:
+            return _error("TEMPLATE_TITLE_MISMATCH",
+                          "Synchronize the library and embedded workout titles before applying this template.",
+                          library_id=library_id, item_id=item_id, title=title)
         try:
             calendar = await http.get(list_url, headers=headers)
             items = calendar.json() if calendar.status_code == 200 else None
@@ -1133,7 +1137,7 @@ async def rename_native_strength_library_item(
                 "kind": "native_strength", "library_id": library_id,
                 "item_id": item_id, "name": new_title, **extra,
             }
-        if source.get("title") == new_title:
+        if source.get("title") == new_title and workout.get("title") == new_title:
             return result(already_current=True)
         if any(
             _native_item_id(row) != item_id
@@ -1143,10 +1147,14 @@ async def rename_native_strength_library_item(
             return _error("TITLE_CONFLICT", "Another native template already has this title.")
 
         baseline = copy.deepcopy(workout)
+        # The provider applies workout.title, not the library wrapper title.
+        # Synchronize both in the same save; preserve every other field.
+        expected_workout = copy.deepcopy(baseline)
+        expected_workout["title"] = new_title
         before_ids = sorted(str(row.get("id")) for row in rows or [])
         payload = {
             "id": source["id"], "libraryId": library_id, "title": new_title,
-            "workout": copy.deepcopy(baseline),
+            "workout": copy.deepcopy(expected_workout),
             "workoutLibraryItemType": "ActivityWorkoutTemplate",
         }
         try:
@@ -1168,7 +1176,13 @@ async def rename_native_strength_library_item(
         ):
             return _error("PROVIDER_DRIFT", "Native library membership changed during rename.")
         target = verified[0]
-        changed_paths = _native_difference_paths(baseline, target.get("workout"))
+        if (target.get("title") != new_title
+                and target.get("workout") == baseline
+                and target.get("libraryId") == library_id
+                and target.get("workoutLibraryItemType") == "ActivityWorkoutTemplate"):
+            return _error("AMBIGUOUS_WRITE" if response is None else "READBACK_FAILED",
+                          "Native rename was not verified; do not retry blindly.")
+        changed_paths = _native_difference_paths(expected_workout, target.get("workout"))
         if target.get("libraryId") != library_id:
             changed_paths.append("libraryId")
         if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
