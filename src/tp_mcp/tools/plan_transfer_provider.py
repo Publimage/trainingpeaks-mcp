@@ -271,6 +271,33 @@ def _strength_blocks(blocks: Any, *, source: bool) -> list[dict[str, Any]]:
     return result
 
 
+def _strength_content_equivalent(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
+    """Allow regenerated prescription parameter IDs only at their observed path."""
+    def comparable(content: dict[str, Any]) -> dict[str, Any] | None:
+        value = copy.deepcopy(content)
+        blocks = value.get("blocks")
+        if not isinstance(blocks, list):
+            return value
+        for block in blocks:
+            if not isinstance(block, dict) or not isinstance(block.get("prescriptions"), list):
+                continue
+            for prescription in block["prescriptions"]:
+                if not isinstance(prescription, dict) or not isinstance(prescription.get("parameters"), list):
+                    continue
+                for parameter in prescription["parameters"]:
+                    if not isinstance(parameter, dict) or not isinstance(parameter.get("parameter"), str):
+                        continue
+                    if "id" in parameter:
+                        instance_id = parameter["id"]
+                        if type(instance_id) is not str or not instance_id.strip():
+                            return None
+                        parameter["id"] = ""
+        return value
+
+    before, after = comparable(expected), comparable(actual)
+    return before is not None and after is not None and _json(before) == _json(after)
+
+
 def _strength(row: dict[str, Any], *, source: bool) -> dict[str, Any]:
     _need(row.get("workoutType") == "StructuredStrength", "UNSUPPORTED_NATIVE_WORKOUT")
     if source:
@@ -664,7 +691,9 @@ class TrainingPeaksTransferGateway:
         return _identity(result.data, *ids)
 
     def content_equivalent(self, item: TransferItem, actual: dict[str, Any]) -> bool:
-        return item.kind == "classic" and _classic_content_equivalent(item.content, actual)
+        if item.kind == "classic":
+            return _classic_content_equivalent(item.content, actual)
+        return item.kind == "strength" and _strength_content_equivalent(item.content, actual)
 
     async def verify_source(self, snapshot: PlanSnapshot) -> bool:
         _need(self._request is not None and self._snapshot == snapshot, "PREFLIGHT_REQUIRED")

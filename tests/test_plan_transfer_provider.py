@@ -19,6 +19,7 @@ from tp_mcp.tools.plan_transfer_provider import (
     _note_orders,
     _pdf,
     _strength,
+    _strength_content_equivalent,
 )
 
 PLAN = 10
@@ -527,3 +528,30 @@ def test_derived_velocity_equivalence_is_narrow_and_mathematically_checked():
     assert not _classic_content_equivalent(expected, {**actual, "velocityPlanned": True})
     assert not _classic_content_equivalent({**expected, "totalTimePlanned": 0}, actual)
     assert not _classic_content_equivalent(expected, {**actual, "velocityPlanned": float("inf")})
+
+
+def test_native_strength_equivalence_ignores_only_regenerated_parameter_ids():
+    source = strength()
+    source_prescription = source["blocks"][0]["prescriptions"][0]
+    source_prescription["parameters"][0]["id"] = "plan-parameter"
+    expected = _strength(source, source=True)
+    target = copy.deepcopy(source)
+    prescription = target["blocks"][0]["prescriptions"][0]
+    parameter = prescription["parameters"][0]
+    parameter["id"] = "calendar-parameter"
+    assert _strength_content_equivalent(expected, _strength(target, source=False))
+    assert source_prescription["parameters"][0]["id"] == "plan-parameter"
+
+    parameter["inputFormat"] = "Decimal"
+    assert not _strength_content_equivalent(expected, _strength(target, source=False))
+    parameter["inputFormat"] = "Integer"
+    prescription["sets"][0]["parameterValues"][0]["prescribedValue"] = "9"
+    assert not _strength_content_equivalent(expected, _strength(target, source=False))
+    prescription["sets"][0]["parameterValues"][0]["prescribedValue"] = "8"
+    prescription["exercise"]["id"] = "7"
+    assert not _strength_content_equivalent(expected, _strength(target, source=False))
+    prescription["exercise"]["id"] = "6"
+    parameter["id"] = ""
+    assert not _strength_content_equivalent(expected, _strength(target, source=False))
+    parameter.pop("id")
+    assert not _strength_content_equivalent(expected, _strength(target, source=False))
