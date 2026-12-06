@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 import asyncio
 import copy
+import re
 from datetime import date as calendar_date
 from datetime import datetime, timedelta
 
@@ -982,7 +983,8 @@ async def copy_native_strength_to_library(
 
 
 async def get_native_strength_library_items(
-    client: TPClient, library_id: int,
+    client: TPClient, library_id: int, *, full_details: bool = False,
+    offset: int = 0, limit: int | None = None,
 ) -> dict[str, Any]:
     """List native Strength Builder templates with their provider item IDs."""
     http, headers, err = await _native_session(client)
@@ -1000,6 +1002,9 @@ async def get_native_strength_library_items(
         item_id = _native_item_id(row)
         if item_id is None:
             return _error("PROVIDER_DRIFT", "A native Strength template has no valid item ID.")
+        if full_details:
+            items.append(row)
+            continue
         items.append({
             "item_id": str(item_id),
             "title": row.get("title") or workout.get("title"),
@@ -1007,6 +1012,13 @@ async def get_native_strength_library_items(
             "instructions": workout.get("instructions"),
             "block_count": len(workout.get("blocks") or []),
         })
+    if full_details or offset or limit is not None:
+        items.sort(key=lambda row: int(row.get("id") if full_details else row["item_id"]))
+        total = len(items)
+        end = total if limit is None else offset + limit
+        page = items[offset:end]
+        return {"library_id": str(library_id), "count": len(page), "items": page,
+                "total_count": total, "next_offset": end if end < total else None}
     return {"library_id": str(library_id), "count": len(items), "items": items}
 
 
@@ -1083,11 +1095,12 @@ async def rename_native_strength_library_item(
     name: str | None,
     *,
     title_only: bool,
+    description: str | None = None,
 ) -> dict[str, Any]:
-    """Rename an existing owned native template in place, never an athlete copy.
+    """Edit title or instructions of an owned native template, never an athlete copy.
 
     Called only after a successful classic read found no matching item.
-    Other native mutation fields are deliberately unsupported here.
+    The legacy title_only flag excludes non-editorial mutation fields.
     """
     user = await client._get_user_data()
     if not isinstance(user, dict):
@@ -1127,17 +1140,36 @@ async def rename_native_strength_library_item(
         ):
             return _error("PROVIDER_DRIFT", "Target is not an undated native Strength template.")
         if not title_only:
-            return _error("UNSUPPORTED_NATIVE_UPDATE", "Native Strength library edits currently support title only.")
-        if not isinstance(name, str) or not name.strip():
+            return _error("UNSUPPORTED_NATIVE_UPDATE", "Native Strength library edits currently support title and instructions only.")
+        if name is None and description is None:
+            return _error("VALIDATION_ERROR", "Specify a title or instructions.")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
             return _error("VALIDATION_ERROR", "Template title must not be empty.")
-        new_title = name.strip()
+        new_title = name.strip() if name is not None else source.get("title")
+        if not isinstance(new_title, str) or not new_title.strip():
+            return _error("PROVIDER_DRIFT", "Native template lacks its wrapper title.")
+        if description is not None:
+            if not isinstance(description, str) or not description.strip():
+                return _error("VALIDATION_ERROR", "Native instructions must not be empty.")
+            # Editorial-only updates must preserve all existing inline media.
+            # Native exercise objects, videos and prescriptions are separately
+            # protected by the complete expected-workout equality check.
+            links = set(re.findall(r"https?://[^\\s]+", str(workout.get("instructions") or "")))
+            if not links.issubset(set(re.findall(r"https?://[^\\s]+", description))):
+                return _error("EXERCISE_MEDIA_NOT_READY", "Existing instruction links must be preserved.")
+            try:
+                assert_exercise_media_ready(description, sport="strength",
+                                            surface="workout-library:native-instructions", title=new_title)
+            except ExerciseMediaGateError as exc:
+                return _error("EXERCISE_MEDIA_NOT_READY", str(exc))
         def result(**extra: Any) -> dict[str, Any]:
             return {
                 "success": True, "readback_verified": True,
                 "kind": "native_strength", "library_id": library_id,
                 "item_id": item_id, "name": new_title, **extra,
             }
-        if source.get("title") == new_title and workout.get("title") == new_title:
+        if (source.get("title") == new_title and workout.get("title") == new_title
+                and (description is None or workout.get("instructions") == description)):
             return result(already_current=True)
         if any(
             _native_item_id(row) != item_id
@@ -1151,6 +1183,8 @@ async def rename_native_strength_library_item(
         # Synchronize both in the same save; preserve every other field.
         expected_workout = copy.deepcopy(baseline)
         expected_workout["title"] = new_title
+        if description is not None:
+            expected_workout["instructions"] = description
         before_ids = sorted(str(row.get("id")) for row in rows or [])
         payload = {
             "id": source["id"], "libraryId": library_id, "title": new_title,
