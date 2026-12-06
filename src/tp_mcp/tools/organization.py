@@ -1006,6 +1006,114 @@ async def get_native_strength_library_items(
     return {"library_id": str(library_id), "count": len(items), "items": items}
 
 
+async def rename_native_strength_library_item(
+    client: TPClient,
+    library_id: int,
+    item_id: int,
+    name: str | None,
+    *,
+    title_only: bool,
+) -> dict[str, Any]:
+    """Rename an existing owned native template in place, never an athlete copy.
+
+    Called only after a successful classic read found no matching item.
+    Other native mutation fields are deliberately unsupported here.
+    """
+    user = await client._get_user_data()
+    if not isinstance(user, dict):
+        return _error("AUTH_INVALID", "Could not resolve authenticated library owner.")
+    try:
+        owner = int(user["personId"])
+    except (TypeError, KeyError, ValueError):
+        return _error("AUTH_INVALID", "Could not resolve authenticated library owner.")
+    libraries, err = await _read_library_inventory(client)
+    if err:
+        return err
+    if _owned_library(libraries or [], library_id, owner) is None:
+        return _error("FORBIDDEN_OR_NOT_FOUND", "Library is not a mutable coach-owned library.")
+    http, headers, err = await _native_session(client)
+    if err or http is None or headers is None:
+        return err or _error("AUTH_INVALID", "Native library session unavailable.")
+    async with http:
+        rows, err = await _read_native_items_http(http, headers, library_id)
+        if err:
+            return err
+        matches = [row for row in rows or [] if _native_item_id(row) == item_id]
+        if not matches:
+            return _error("NOT_FOUND", f"Item {item_id} not found in library {library_id}.")
+        if len(matches) != 1:
+            return _error("PROVIDER_DRIFT", "Native template identity is ambiguous.")
+        source = matches[0]
+        workout = source.get("workout")
+        if (
+            source.get("libraryId") != library_id
+            or source.get("workoutLibraryItemType") != "ActivityWorkoutTemplate"
+            or not isinstance(workout, dict)
+            or workout.get("workoutType") != "StructuredStrength"
+            or workout.get("calendarId") is not None
+            or workout.get("prescribedDate") is not None
+            or not isinstance(workout.get("blocks"), list)
+            or not workout["blocks"]
+        ):
+            return _error("PROVIDER_DRIFT", "Target is not an undated native Strength template.")
+        if not title_only:
+            return _error("UNSUPPORTED_NATIVE_UPDATE", "Native Strength library edits currently support title only.")
+        if not isinstance(name, str) or not name.strip():
+            return _error("VALIDATION_ERROR", "Template title must not be empty.")
+        new_title = name.strip()
+        def result(**extra: Any) -> dict[str, Any]:
+            return {
+                "success": True, "readback_verified": True,
+                "kind": "native_strength", "library_id": library_id,
+                "item_id": item_id, "name": new_title, **extra,
+            }
+        if source.get("title") == new_title:
+            return result(already_current=True)
+        if any(
+            _native_item_id(row) != item_id
+            and str(row.get("title") or "").strip().casefold() == new_title.casefold()
+            for row in rows or []
+        ):
+            return _error("TITLE_CONFLICT", "Another native template already has this title.")
+
+        baseline = copy.deepcopy(workout)
+        before_ids = sorted(str(row.get("id")) for row in rows or [])
+        payload = {
+            "id": source["id"], "libraryId": library_id, "title": new_title,
+            "workout": copy.deepcopy(baseline),
+            "workoutLibraryItemType": "ActivityWorkoutTemplate",
+        }
+        try:
+            response = await http.post(
+                STRENGTH_API_BASE + _NATIVE_SAVE, headers=headers, json=payload,
+            )
+        except httpx.RequestError:
+            response = None
+        # A failed or uncertain save must never cause a second POST.
+        after, err = await _read_native_items_http(http, headers, library_id)
+        if response is not None and response.status_code in (401, 403):
+            return _error("AUTH_OR_PERMISSION_DENIED", "Native rename denied; no retry.", readback_verified=False)
+        if err:
+            return _error("AMBIGUOUS_WRITE", "Native rename readback failed; do not retry blindly.")
+        verified = [row for row in after or [] if _native_item_id(row) == item_id]
+        if (
+            len(verified) != 1
+            or sorted(str(row.get("id")) for row in after or []) != before_ids
+        ):
+            return _error("PROVIDER_DRIFT", "Native library membership changed during rename.")
+        target = verified[0]
+        if (
+            target.get("libraryId") != library_id
+            or target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate"
+            or target.get("workout") != baseline
+        ):
+            return _error("PROVIDER_DRIFT", "Native rename changed protected workout data.")
+        if target.get("title") != new_title:
+            return _error("AMBIGUOUS_WRITE" if response is None else "READBACK_FAILED",
+                          "Native rename was not verified; do not retry blindly.")
+        return result(already_current=False)
+
+
 async def _resolve_library_item(
     client: TPClient,
     http: httpx.AsyncClient,
