@@ -62,6 +62,19 @@ class Native:
             raise httpx.ReadTimeout("uncertain")
         if self.mode != "unchanged":
             self.items[0] = copy.deepcopy(json)
+        if self.mode in {"timestamp", "timestamp_and_drift", "timestamp_backwards", "timestamp_invalid", "timestamp_missing", "timestamp_nested_id"}:
+            workout = self.items[0]["workout"]
+            workout["lastUpdatedAt"] = "2026-12-06T09:04:03"
+            if self.mode == "timestamp_and_drift":
+                workout["blocks"][0]["prescriptions"][0]["coachNotes"] = "changed"
+            if self.mode == "timestamp_backwards":
+                workout["lastUpdatedAt"] = "2026-12-06T08:54:02"
+            if self.mode == "timestamp_invalid":
+                workout["lastUpdatedAt"] = "not-a-timestamp"
+            if self.mode == "timestamp_missing":
+                del workout["lastUpdatedAt"]
+            if self.mode == "timestamp_nested_id":
+                workout["blocks"][0]["id"] = 999
         if self.mode == "drift":
             self.items[0]["workout"]["blocks"][0]["prescriptions"][0]["coachNotes"] = "changed"
         if self.mode == "duplicate":
@@ -280,3 +293,40 @@ def test_native_diff_reports_missing_and_nested_fields():
         {"blocks": [{"id": 1}], "duration": 30},
         {"blocks": [{"id": 2}], "new": None},
     ) == ["workout.blocks[0].id", "workout.duration", "workout.new"]
+
+
+def test_observed_provider_timestamp_only_is_verified(wired):
+    n, _, _ = wired
+    n.items[0]["workout"]["lastUpdatedAt"] = "2026-12-06T08:55:02"
+    before = copy.deepcopy(n.items)
+    n.mode = "timestamp"
+    result = rename()
+    assert result["readback_verified"] is True
+    assert result["provider_updated_fields"] == ["workout.lastUpdatedAt"]
+    assert n.items[0]["workout"] == {
+        **before[0]["workout"], "lastUpdatedAt": "2026-12-06T09:04:03",
+    }
+    assert n.items[1] == before[1]
+    assert len(n.posts) == 1 and n.reads == 2
+
+
+@pytest.mark.parametrize("mode", [
+    "timestamp_and_drift", "timestamp_backwards", "timestamp_invalid",
+    "timestamp_missing", "timestamp_nested_id",
+])
+def test_timestamp_does_not_weaken_other_native_guards(wired, mode):
+    n, _, _ = wired
+    n.items[0]["workout"]["lastUpdatedAt"] = "2026-12-06T08:55:02"
+    n.mode = mode
+    result = rename()
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert result["readback_verified"] is False
+    assert len(n.posts) == 1 and n.reads == 2
+
+
+def test_new_timestamp_without_baseline_is_not_assumed_safe(wired):
+    n, _, _ = wired
+    n.mode = "timestamp"
+    result = rename()
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert result["readback_verified"] is False
