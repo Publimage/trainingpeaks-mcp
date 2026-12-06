@@ -1054,7 +1054,7 @@ def _native_difference_paths(before: Any, after: Any, path: str = "workout") -> 
             return [f"{path}.length"]
         return [
             change
-            for index, (left, right) in enumerate(zip(before, after))
+            for index, (left, right) in enumerate(zip(before, after, strict=True))
             for change in _native_difference_paths(left, right, f"{path}[{index}]")
         ]
     return [] if before == after else [path]
