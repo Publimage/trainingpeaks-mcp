@@ -475,7 +475,7 @@ async def test_order_diagnostics_collect_classic_and_native_shapes_without_write
     row.pop("orderOnDay")
     row["sortOrder"] = 2
     detail = native.data["/rx/activity/v1/workouts/601"]
-    detail["orderOnDay"] = None
+    detail["orderOnDay"] = -1
     detail["displayOrder"] = "private data must not be logged"
     with pytest.raises(TransferError) as error:
         await gateway.preflight(request)
@@ -485,6 +485,28 @@ async def test_order_diagnostics_collect_classic_and_native_shapes_without_write
     assert report["order_shapes"]["classic"] == [{"fields": {"sortOrder": 2}, "count": 1}]
     assert report["order_shapes"]["strength_summary"] == [{"fields": {}, "count": 1}]
     assert report["order_shapes"]["strength_detail"] == [{
-        "fields": {"orderOnDay": None, "displayOrder": {"type": "str"}}, "count": 1}]
+        "fields": {"orderOnDay": -1, "displayOrder": {"type": "str"}}, "count": 1}]
     assert "private data" not in str(report)
     assert client.writes == [] and all(m == "GET" for m, _, _ in native.calls)
+
+
+@pytest.mark.asyncio
+async def test_explicit_null_order_roundtrips_classic_and_native(setup_gateway):
+    gateway, client, native, request = setup_gateway
+    raw_classic = client.data[f"/plans/v1/plans/{PLAN}/workouts/2027-01-04/2027-01-11"][0]
+    raw_classic["orderOnDay"] = None
+    raw_native = native.data["/rx/activity/v1/workouts/601"]
+    raw_native["orderOnDay"] = None
+    snapshot = await gateway.preflight(request)
+    classic_item = next(i for i in snapshot.items if i.kind == "classic")
+    native_item = next(i for i in snapshot.items if i.kind == "strength")
+    assert classic_item.order is None and native_item.order is None
+    await gateway.create(request, classic_item, "2028-01-05", False, None)
+    assert "orderOnDay" in client.writes[0][2] and client.writes[0][2]["orderOnDay"] is None
+    native_payload = _native_payload(native_item.content, ATHLETE, "2028-01-06", None, True)
+    assert "orderOnDay" in native_payload and native_payload["orderOnDay"] is None
+    target = {**raw_classic, "athleteId": ATHLETE, "workoutDay": "2028-01-05T00:00:00"}
+    client.data[f"/fitness/v6/athletes/{ATHLETE}/workouts/2028-01-03/2028-01-09"] = [target]
+    actual = await gateway.inventory(request)
+    assert actual[0]["order"] is None
+    assert await gateway.verify_source(snapshot)
