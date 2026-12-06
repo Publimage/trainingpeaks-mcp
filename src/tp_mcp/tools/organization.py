@@ -1140,7 +1140,8 @@ async def rename_native_strength_library_item(
         ):
             return _error("PROVIDER_DRIFT", "Target is not an undated native Strength template.")
         if not title_only:
-            return _error("UNSUPPORTED_NATIVE_UPDATE", "Native Strength library edits currently support title and instructions only.")
+            return _error("UNSUPPORTED_NATIVE_UPDATE",
+                          "Native Strength library edits currently support title and instructions only.")
         if name is None and description is None:
             return _error("VALIDATION_ERROR", "Specify a title or instructions.")
         if name is not None and (not isinstance(name, str) or not name.strip()):
@@ -1149,7 +1150,8 @@ async def rename_native_strength_library_item(
         if not isinstance(new_title, str) or not new_title.strip():
             return _error("PROVIDER_DRIFT", "Native template lacks its wrapper title.")
         if name is None and workout.get("title") != new_title:
-            return _error("TEMPLATE_TITLE_MISMATCH", "Specify the title explicitly to synchronize it before editing instructions.")
+            return _error("TEMPLATE_TITLE_MISMATCH",
+                          "Specify the title explicitly to synchronize it before editing instructions.")
         if description is not None:
             if not isinstance(description, str) or not description.strip():
                 return _error("VALIDATION_ERROR", "Native instructions must not be empty.")
