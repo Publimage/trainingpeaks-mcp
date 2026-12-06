@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import suppress
 from typing import Any
 
 from pydantic import ValidationError
@@ -830,10 +831,8 @@ async def tp_update_library_item(
         # TrainingPeaks may serialize the same Builder as an object or JSON text.
         for item in (expected, observed):
             if isinstance(item.get("structure"), str):
-                try:
+                with suppress(json.JSONDecodeError):
                     item["structure"] = json.loads(item["structure"])
-                except json.JSONDecodeError:
-                    pass
 
         if expected != observed:
             return {
