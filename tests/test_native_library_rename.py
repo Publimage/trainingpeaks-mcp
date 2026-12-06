@@ -19,7 +19,7 @@ def template(iid=IID, title="Forza | Old 35'"):
         "id": iid, "libraryId": LID, "title": title,
         "workoutLibraryItemType": "ActivityWorkoutTemplate",
         "workout": {
-            "id": 124, "workoutType": "StructuredStrength",
+            "id": 124, "workoutType": "StructuredStrength", "title": title,
             "calendarId": None, "prescribedDate": None,
             "instructions": "Preserve exact instructions",
             "prescribedDurationInSeconds": 2100,
@@ -75,6 +75,8 @@ class Native:
                 del workout["lastUpdatedAt"]
             if self.mode == "timestamp_nested_id":
                 workout["blocks"][0]["id"] = 999
+        if self.mode == "outer_only":
+            self.items[0]["workout"]["title"] = "Forza | Old 35'"
         if self.mode == "drift":
             self.items[0]["workout"]["blocks"][0]["prescriptions"][0]["coachNotes"] = "changed"
         if self.mode == "duplicate":
@@ -142,7 +144,9 @@ def test_native_rename_preserves_complete_workout_and_other_item(wired):
     assert result["kind"] == "native_strength"
     assert result["item_id"] == IID
     assert len(n.posts) == 1 and n.reads == 2 and not c.puts
-    assert n.items[0]["workout"] == before[0]["workout"]
+    assert n.items[0]["workout"] == {
+        **before[0]["workout"], "title": "Forza | Richiamo 35'",
+    }
     assert n.items[1] == before[1]
     assert n.items[0]["id"] == IID and n.items[0]["libraryId"] == LID
     assert n.items[0]["title"] == "Forza | Richiamo 35'"
@@ -304,7 +308,8 @@ def test_observed_provider_timestamp_only_is_verified(wired):
     assert result["readback_verified"] is True
     assert result["provider_updated_fields"] == ["workout.lastUpdatedAt"]
     assert n.items[0]["workout"] == {
-        **before[0]["workout"], "lastUpdatedAt": "2026-12-06T09:04:03",
+        **before[0]["workout"], "title": "Forza | Richiamo 35'",
+        "lastUpdatedAt": "2026-12-06T09:04:03",
     }
     assert n.items[1] == before[1]
     assert len(n.posts) == 1 and n.reads == 2
@@ -330,3 +335,35 @@ def test_new_timestamp_without_baseline_is_not_assumed_safe(wired):
     result = rename()
     assert result["error_code"] == "PROVIDER_DRIFT"
     assert result["readback_verified"] is False
+
+
+def test_same_wrapper_title_repairs_historical_embedded_title(wired):
+    n, _, _ = wired
+    n.items[0]["workout"]["title"] = "Legacy week-specific title"
+    before = copy.deepcopy(n.items)
+    result = rename("Forza | Old 35'")
+    assert result["readback_verified"] is True
+    assert result["already_current"] is False
+    assert n.items[0]["workout"] == {
+        **before[0]["workout"], "title": "Forza | Old 35'",
+    }
+    assert len(n.posts) == 1
+
+
+def test_wrapper_only_save_does_not_pass(wired):
+    n, _, _ = wired
+    n.mode = "outer_only"
+    result = rename()
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert result["changed_fields"] == ["workout.title"]
+    assert len(n.posts) == 1
+
+
+def test_apply_rejects_mismatched_title_before_mutation(wired):
+    n, c, _ = wired
+    n.items[0]["workout"]["title"] = "Legacy week-specific title"
+    result = asyncio.run(organization.schedule_native_strength_template(
+        c, LID, IID, 777, "2027-01-01", False,
+    ))
+    assert result["error_code"] == "TEMPLATE_TITLE_MISMATCH"
+    assert not n.posts
