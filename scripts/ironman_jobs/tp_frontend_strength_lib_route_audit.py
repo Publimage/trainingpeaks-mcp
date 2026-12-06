@@ -36,7 +36,8 @@ async def main()->int:
     base="https://app.trainingpeaks.com/"
     targets=("onCopyCalendarActivityToLibrary","copyCalendarActivityToLibrary",
              "onCopyActivityToLibrary","copyWorkoutToLibrary",
-             "addWorkoutToLibrary","addWorkoutToLibraryFolder")
+             "addWorkoutToLibrary","addWorkoutToLibraryFolder",
+             "_compareBySortOrder","_compareByTime","_compareById")
     async with httpx.AsyncClient(timeout=22,follow_redirects=False,headers={"User-Agent":"Mozilla/5.0"}) as h:
         page=await h.get(base)
         if page.status_code!=200:return 3
@@ -60,7 +61,8 @@ async def main()->int:
                         if mm:
                             matches=[]
                             for m in mm[:3]:
-                                a,b=max(0,m.start()-180),min(len(body),m.end()+260)
+                                radius=950 if term.startswith('_compareBy') else 180
+                                a,b=max(0,m.start()-radius),min(len(body),m.end()+max(radius,260))
                                 matches.append(body[a:b].replace("\n"," "))
                             hits.append({"term":term,"count":len(mm),"samples":matches})
                     return {"asset":urlparse(url).path,"bytes":len(body),"hits":hits}
@@ -72,6 +74,7 @@ async def main()->int:
                           "skipped_oversize":[x for x in results if x.get("status")=="OVERSIZED"],
                           "failed":[x for x in results if x.get("http")!=None or x.get("error")][:12]},
                           ensure_ascii=False),flush=True)
+        matched.sort(key=lambda result: not any(hit['term'].startswith('_compareBy') for hit in result['hits']))
         for r in matched:
             print(json.dumps(r,ensure_ascii=False),flush=True)
     return 0

@@ -92,13 +92,13 @@ def _order_fields(row: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def _order(row: dict[str, Any]) -> int:
+def _order(row: dict[str, Any]) -> int | None:
     value = row.get("orderOnDay")
-    if type(value) is not int or value < 0:
+    if "orderOnDay" not in row or not (value is None or (type(value) is int and value >= 0)):
         error = TransferError("ORDER_NOT_READABLE", "order not readable")
         error.progress = {"provider_contract": {"order_fields": _order_fields(row)}}
         raise error
-    return value
+    return cast(int | None, value)
 
 
 def _audit_source_orders(classic: list[dict[str, Any]],
@@ -112,7 +112,8 @@ def _audit_source_orders(classic: list[dict[str, Any]],
             shape = _json(_order_fields(row))
             groups[kind][shape] = groups[kind].get(shape, 0) + 1
     invalid = [row for row in classic + [detail for _, detail in strength]
-               if type(row.get("orderOnDay")) is not int or row["orderOnDay"] < 0]
+               if "orderOnDay" not in row or not (row["orderOnDay"] is None
+                   or (type(row["orderOnDay"]) is int and row["orderOnDay"] >= 0))]
     if invalid:
         error = TransferError("ORDER_NOT_READABLE", "source order not readable")
         error.progress = {"provider_contract": {
@@ -264,7 +265,7 @@ def _strength(row: dict[str, Any], *, source: bool) -> dict[str, Any]:
 
 
 def _native_payload(content: dict[str, Any], athlete_id: int, target_date: str,
-                    order: int, hidden: bool) -> dict[str, Any]:
+                    order: int | None, hidden: bool) -> dict[str, Any]:
     payload = {k: copy.deepcopy(v) for k, v in content.items() if v is not None}
     payload.update(id=str(uuid.uuid4()), calendarId=athlete_id, prescribedDate=target_date,
                    orderOnDay=order, isHidden=hidden)
@@ -446,7 +447,7 @@ class TrainingPeaksTransferGateway:
         _need(bool(items) and len(items) <= MAX_ITEMS, "SOURCE_EMPTY_OR_TOO_LARGE")
         _need(len({(item.kind, item.source_id) for item in items}) == len(items),
               "DUPLICATE_SOURCE_ID")
-        items.sort(key=lambda item: (item.offset_days, item.order,
+        items.sort(key=lambda item: (item.offset_days, item.order is None, 0 if item.order is None else item.order,
                                      ("classic", "strength", "note", "attachment").index(item.kind),
                                      item.source_id))
         source_visibility.sort()

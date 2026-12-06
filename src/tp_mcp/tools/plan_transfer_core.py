@@ -38,7 +38,7 @@ class TransferItem:
     kind: str
     source_id: str
     offset_days: int
-    order: int
+    order: int | None
     content: dict[str, Any]
     parent_source_id: str | None = None
 
@@ -133,6 +133,16 @@ def _schedule(request: TransferRequest, item: TransferItem) -> tuple[str, bool]:
     return target.isoformat(), request.visible_through is not None and target > _day(request.visible_through)
 
 
+def _valid_order(kind: str, value: Any) -> bool:
+    # Explicit null is the provider's unset state, not an invented ordinal.
+    return (value is None and kind in ("classic", "strength")) or (type(value) is int and value >= 0)
+
+
+def _processing_order(value: int | None) -> tuple[bool, int]:
+    """Deterministic processing key only; not a provider display ordinal."""
+    return value is None, 0 if value is None else value
+
+
 def _snapshot(request: TransferRequest, snapshot: PlanSnapshot) -> list[TransferItem]:
     _need(isinstance(snapshot, PlanSnapshot) and snapshot.plan_id == request.source_plan_id,
           "SOURCE_IDENTITY", "Source plan identity differs from the request.")
@@ -151,7 +161,7 @@ def _snapshot(request: TransferRequest, snapshot: PlanSnapshot) -> list[Transfer
         keys.add(_key(item))
         _need(type(item.offset_days) is int and 0 <= item.offset_days < snapshot.day_count,
               "INVALID_SOURCE", "Source object falls outside the declared range.")
-        _need(type(item.order) is int and item.order >= 0 and type(item.content) is dict,
+        _need(_valid_order(item.kind, item.order) and type(item.content) is dict,
               "INVALID_SOURCE", "Source content or order is malformed.")
         _json(item.content)
         _schedule(request, item)
@@ -164,7 +174,9 @@ def _snapshot(request: TransferRequest, snapshot: PlanSnapshot) -> list[Transfer
                   "INVALID_PARENT", "Attachment date differs from its parent note.")
         else:
             _need(item.parent_source_id is None, "INVALID_PARENT", "Only attachments may have a parent.")
-    return sorted(snapshot.items, key=lambda x: (x.kind == "attachment", x.offset_days, x.order, _key(x)))
+    return sorted(snapshot.items, key=lambda x: (
+        x.kind == "attachment", x.offset_days, _processing_order(x.order), _key(x),
+    ))
 
 
 async def _inventory(request: TransferRequest, snapshot: PlanSnapshot, gateway: Gateway) -> list[dict[str, Any]]:
@@ -184,7 +196,7 @@ def _validate_rows(request: TransferRequest, snapshot: PlanSnapshot, rows: Any) 
         seen.add(identity)
         _need(0 <= (_day(row.get("date")) - start).days < snapshot.day_count,
               "INVALID_INVENTORY", "Gateway must return only the complete requested range.")
-        _need(type(row.get("order")) is int and row["order"] >= 0
+        _need("order" in row and _valid_order(row["kind"], row["order"])
               and type(row.get("hidden")) is bool and type(row.get("content")) is dict,
               "INVALID_INVENTORY", "Missing destination order, visibility, or normalized content.")
         _json(row["content"])

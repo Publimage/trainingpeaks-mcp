@@ -303,3 +303,30 @@ async def test_journal_symlink_is_rejected(tmp_path):
     with pytest.raises(TransferError) as error:
         await transfer(request(), gateway, link, execute=True)
     assert error.value.code == "UNSAFE_JOURNAL" and gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_default_order_is_preserved_and_distinct_from_explicit_zero(tmp_path):
+    items = [
+        TransferItem("classic", "c1", 0, None, {"title": "Default"}),
+        TransferItem("strength", "s1", 0, 0, {"title": "Explicit zero"}),
+        TransferItem("classic", "c2", 0, None, {"title": "Default two"}),
+    ]
+    gateway = FakeGateway(items)
+    result = await transfer(request(), gateway, tmp_path, execute=True)
+    assert result["status"] == "DONE_VERIFIED"
+    assert {row["content"]["title"]: row["order"] for row in gateway.rows} == {
+        "Default": None, "Explicit zero": 0, "Default two": None}
+    replay = await transfer(request(), gateway, tmp_path, execute=True)
+    assert replay["create_calls_this_run"] == 0
+    next(row for row in gateway.rows if row["content"]["title"] == "Default")["order"] = 0
+    with pytest.raises(TransferError, match="differs from the source"):
+        await transfer(request(), gateway, tmp_path, execute=True)
+
+
+@pytest.mark.asyncio
+async def test_notes_cannot_use_unset_ordinal(tmp_path):
+    gateway = FakeGateway([TransferItem("note", "n1", 0, None, {"title": "Invalid"})])
+    with pytest.raises(TransferError, match="order is malformed"):
+        await transfer(request(), gateway, tmp_path, execute=True)
+    assert not gateway.calls
