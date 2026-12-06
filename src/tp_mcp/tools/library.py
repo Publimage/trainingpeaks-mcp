@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import suppress
 from typing import Any
 
 from pydantic import ValidationError
@@ -804,9 +805,51 @@ async def tp_update_library_item(
                 "message": put_response.message,
             }
 
+        # A provider acknowledgement is not proof that the template was saved.
+        readback = await client.get(get_endpoint)
+        items = readback.data
+        if readback.is_error or not isinstance(items, list):
+            return {
+                "isError": True,
+                "error_code": "LIBRARY_UPDATE_READBACK_UNAVAILABLE",
+                "library_id": lib_validated.workout_id,
+                "item_id": item_validated.workout_id,
+                "readback_verified": False,
+                "message": "TrainingPeaks accepted the update, but saved state could not be read.",
+            }
+
+        saved = next(
+            (
+                item for item in items
+                if isinstance(item, dict)
+                and item.get("exerciseLibraryItemId", item.get("id")) == item_validated.workout_id
+            ),
+            {},
+        )
+        expected = dict(existing)
+        observed = dict(saved)
+        # TrainingPeaks may serialize the same Builder as an object or JSON text.
+        for item in (expected, observed):
+            if isinstance(item.get("structure"), str):
+                with suppress(json.JSONDecodeError):
+                    item["structure"] = json.loads(item["structure"])
+
+        if expected != observed:
+            return {
+                "isError": True,
+                "error_code": "LIBRARY_UPDATE_READBACK_MISMATCH",
+                "library_id": lib_validated.workout_id,
+                "item_id": item_validated.workout_id,
+                "readback_verified": False,
+                "message": "The saved template differs from the requested state. Inspect it before retrying.",
+            }
+
         return {
             "success": True,
-            "message": f"Library item {item_validated.workout_id} updated.",
+            "library_id": lib_validated.workout_id,
+            "item_id": item_validated.workout_id,
+            "readback_verified": True,
+            "message": f"Library item {item_validated.workout_id} updated and verified.",
         }
 
 

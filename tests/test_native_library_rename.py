@@ -92,6 +92,7 @@ class Classic:
         self.items = []
         self.puts = []
         self.deny = False
+        self.persist_puts = True
 
     async def __aenter__(self):
         return self
@@ -116,6 +117,8 @@ class Classic:
 
     async def put(self, path, json):
         self.puts.append((path, copy.deepcopy(json)))
+        if self.persist_puts:
+            self.items = [copy.deepcopy(json)]
         return SimpleNamespace(is_error=False)
 
 
@@ -228,14 +231,28 @@ def test_missing_or_duplicate_native_item(wired):
     assert not n.posts
 
 
-def test_classic_route_unchanged(wired):
+def test_classic_route_verifies_saved_template(wired):
     n, c, sessions = wired
     c.items = [{"exerciseLibraryItemId": IID, "itemName": "Old",
                 "totalTimePlanned": 1.0, "workoutTypeId": 2}]
-    assert rename()["success"]
+    result = rename()
+    assert result["success"] and result["readback_verified"]
     assert len(c.puts) == 1
     assert c.puts[0][1]["totalTimePlanned"] == 1.0
     assert c.puts[0][1]["itemName"] == "Forza | Richiamo 35'"
+    assert not sessions and not n.posts
+
+
+def test_classic_ack_without_matching_readback_is_not_success(wired):
+    n, c, sessions = wired
+    c.items = [{"exerciseLibraryItemId": IID, "itemName": "Old", "workoutTypeId": 2}]
+    c.persist_puts = False
+
+    result = rename()
+
+    assert result["error_code"] == "LIBRARY_UPDATE_READBACK_MISMATCH"
+    assert result["readback_verified"] is False
+    assert len(c.puts) == 1
     assert not sessions and not n.posts
 
 
