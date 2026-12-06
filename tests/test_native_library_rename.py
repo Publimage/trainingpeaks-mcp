@@ -162,7 +162,6 @@ def test_native_noop(wired):
     (" ", {}, "VALIDATION_ERROR"),
     ("Forza | Another 20'", {}, "TITLE_CONFLICT"),
     ("New", {"duration_hours": 1}, "UNSUPPORTED_NATIVE_UPDATE"),
-    ("New", {"description": "changed"}, "UNSUPPORTED_NATIVE_UPDATE"),
     ("New", {"structure": {}}, "UNSUPPORTED_NATIVE_UPDATE"),
 ])
 def test_native_preflight_rejects_unsafe_edits(wired, title, fields, error):
@@ -367,3 +366,76 @@ def test_apply_rejects_mismatched_title_before_mutation(wired):
     ))
     assert result["error_code"] == "TEMPLATE_TITLE_MISMATCH"
     assert not n.posts
+
+
+def test_native_instructions_only_preserves_title_and_prescription(wired):
+    n, _, _ = wired
+    before = copy.deepcopy(n.items)
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), description="Neutral reusable instruction",
+    ))
+    assert result["readback_verified"] is True
+    assert n.items[0]["workout"] == {
+        **before[0]["workout"], "instructions": "Neutral reusable instruction",
+    }
+    assert n.items[0]["title"] == before[0]["title"]
+    assert n.items[1] == before[1]
+    assert len(n.posts) == 1
+
+
+def test_native_instructions_preserve_existing_video_link(wired):
+    n, _, _ = wired
+    n.items[0]["workout"]["instructions"] = "Example https://example.com/video"
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), description="Example without link",
+    ))
+    assert result["error_code"] == "EXERCISE_MEDIA_NOT_READY"
+    assert not n.posts
+
+
+def test_native_instructions_edit_never_accepts_block_drift(wired):
+    n, _, _ = wired
+    n.mode = "drift"
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), description="Neutral reusable instruction",
+    ))
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert len(n.posts) == 1
+
+
+def test_native_full_list_is_paginated_and_exact(wired):
+    n, _, _ = wired
+    result = asyncio.run(library.tp_get_library_items(
+        str(LID), native_strength=True, full_details=True, limit=1,
+    ))
+    assert result["total_count"] == 2 and result["next_offset"] == 1
+    assert result["items"] == [n.items[0]]
+    second = asyncio.run(library.tp_get_library_items(
+        str(LID), native_strength=True, full_details=True, offset=1, limit=1,
+    ))
+    assert second["items"] == [n.items[1]]
+    assert second["next_offset"] is None
+    assert not n.posts
+
+
+def test_classic_full_list_preserves_builder_and_sorts_by_id(wired):
+    n, c, _ = wired
+    c.items = [
+        {"exerciseLibraryItemId": 903, "itemName": "B", "description": "B"},
+        {"exerciseLibraryItemId": IID, "itemName": "A", "description": "A",
+         "structure": {"structure": [{"type": "step"}]}},
+    ]
+    result = asyncio.run(library.tp_get_library_items(str(LID), full_details=True, limit=1))
+    assert result["items"] == [c.items[1]]
+    assert result["total_count"] == 2 and result["next_offset"] == 1
+    assert not n.posts and not c.puts
+
+
+@pytest.mark.parametrize("offset,limit", [(-1, 10), (0, 0), (0, -1)])
+def test_bad_library_pagination_fails_without_read(wired, offset, limit):
+    n, _, _ = wired
+    result = asyncio.run(library.tp_get_library_items(
+        str(LID), native_strength=True, full_details=True, offset=offset, limit=limit,
+    ))
+    assert result["error_code"] == "VALIDATION_ERROR"
+    assert not n.reads and not n.posts
