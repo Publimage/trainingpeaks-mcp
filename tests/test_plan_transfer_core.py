@@ -353,6 +353,37 @@ async def test_readonly_reconciliation_reports_all_fields_without_recreating(tmp
 
 
 @pytest.mark.asyncio
+async def test_nested_readback_identifies_changed_prescriptions_without_revealing_text(tmp_path):
+    blocks = [{"prescriptions": [{"sets": [{"reps": 6, "cue": "private source cue"}]}]}]
+    item = TransferItem("strength", "s1", 0, None, {"title": "Gym", "blocks": blocks})
+    gateway = FakeGateway([item])
+    assert (await transfer(request(), gateway, tmp_path, execute=True))["status"] == "DONE_VERIFIED"
+    provider_set = gateway.rows[0]["content"]["blocks"][0]["prescriptions"][0]["sets"][0]
+    provider_set.update(reps=8, cue="private target cue", rest=None)
+    before = {path.name: path.read_bytes() for path in tmp_path.glob("*.json")}
+
+    inspected = await inspect_transfer(request(), gateway, tmp_path)
+    report = inspected["reconciliation"]["entries"][0]
+    differences = report["detail_differences"]
+    prefix = "content.blocks[0].prescriptions[0].sets[0]"
+    assert report["status"] == "DIFFERENT_OR_MISSING"
+    assert differences == report["inventory_differences"]
+    assert differences[1:] == [
+        {"field": prefix + ".reps", "source": 6, "target": 8},
+        {"field": prefix + ".rest", "source": {"missing": True}, "target": None},
+    ]
+    assert differences[0]["field"] == prefix + ".cue"
+    assert "private" not in str(differences) and gateway.calls == ["s1"]
+    assert before == {path.name: path.read_bytes() for path in tmp_path.glob("*.json")}
+
+    provider_set.update({f"extra_{i}": i for i in range(10)})
+    report = (await inspect_transfer(request(), gateway, tmp_path))["reconciliation"]["entries"][0]
+    assert len(report["detail_differences"]) == 5
+    assert report["detail_differences"][-1]["field"] == "content.blocks"
+    assert report["detail_differences"][-1]["more_differences"] is True
+
+
+@pytest.mark.asyncio
 async def test_resume_existing_returned_id_with_verified_gateway_equivalence(tmp_path):
     item = TransferItem("classic", "c1", 0, None, {"title": "Swim", "speed": None})
     gateway = FakeGateway([item])

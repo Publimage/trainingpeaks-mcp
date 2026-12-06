@@ -13,10 +13,12 @@ import os
 import re
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
+from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -313,6 +315,25 @@ def _diagnostic_value(value: Any) -> Any:
     return {"type": type(value).__name__, "sha256": _sha(value)}
 
 
+_MISSING = object()
+
+
+def _nested_differences(field: str, source: Any, target: Any) -> Iterator[dict[str, Any]]:
+    if source is _MISSING or target is _MISSING:
+        yield {"field": field,
+               "source": {"missing": True} if source is _MISSING else _diagnostic_value(source),
+               "target": {"missing": True} if target is _MISSING else _diagnostic_value(target)}
+    elif type(source) is dict and type(target) is dict:
+        for key in sorted(source.keys() | target.keys()):
+            segment = key if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,63}", key) else f"key:{_sha(key)}"
+            yield from _nested_differences(f"{field}.{segment}", source.get(key, _MISSING), target.get(key, _MISSING))
+    elif type(source) is list and type(target) is list:
+        for index, (before, after) in enumerate(zip_longest(source, target, fillvalue=_MISSING)):
+            yield from _nested_differences(f"{field}[{index}]", before, after)
+    elif _json(source) != _json(target):
+        yield {"field": field, "source": _diagnostic_value(source), "target": _diagnostic_value(target)}
+
+
 def _row_differences(request: TransferRequest, item: TransferItem, row: dict[str, Any],
                      parent: str | None) -> list[dict[str, Any]]:
     target, hidden = _schedule(request, item)
@@ -327,12 +348,15 @@ def _row_differences(request: TransferRequest, item: TransferItem, row: dict[str
             old, new = expected[key], actual[key]
             if isinstance(new, dict):
                 for name in sorted(set(old) | set(new)):
-                    if name not in old or name not in new or _json(old[name]) != _json(new[name]):
-                        differences.append({
-                            "field": "content." + name,
-                            "source": _diagnostic_value(old[name]) if name in old else {"missing": True},
-                            "target": _diagnostic_value(new[name]) if name in new else {"missing": True},
-                        })
+                    field = "content." + name
+                    # The operator has a bounded output. Preserve a whole-field
+                    # fingerprint when the leaf report would exceed its budget.
+                    source, target = old.get(name, _MISSING), new.get(name, _MISSING)
+                    leaves = list(islice(_nested_differences(field, source, target), 5))
+                    differences.extend(leaves[:4])
+                    if len(leaves) == 5:
+                        differences.append({"field": field, "source": _diagnostic_value(source),
+                                            "target": _diagnostic_value(target), "more_differences": True})
                 continue
         if _json(expected[key]) != _json(actual[key]):
             differences.append({"field": key, "source": _diagnostic_value(expected[key]),
