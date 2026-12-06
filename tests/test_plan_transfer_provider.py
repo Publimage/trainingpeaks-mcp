@@ -466,3 +466,25 @@ async def test_pdf_order_preserves_attachment_array_independent_of_parent_order(
     assert (await gateway.read_item(request, items[0], "1801", "1701"))["order"] == 0
     target["attachments"].reverse()
     assert (await gateway.read_item(request, items[0], "1801", "1701"))["order"] == 1
+
+
+@pytest.mark.asyncio
+async def test_order_diagnostics_collect_classic_and_native_shapes_without_writes(setup_gateway):
+    gateway, client, native, request = setup_gateway
+    row = client.data[f"/plans/v1/plans/{PLAN}/workouts/2027-01-04/2027-01-11"][0]
+    row.pop("orderOnDay")
+    row["sortOrder"] = 2
+    detail = native.data["/rx/activity/v1/workouts/601"]
+    detail["orderOnDay"] = None
+    detail["displayOrder"] = "private data must not be logged"
+    with pytest.raises(TransferError) as error:
+        await gateway.preflight(request)
+    assert error.value.code == "ORDER_NOT_READABLE"
+    report = error.value.progress["provider_contract"]
+    assert report["invalid_workout_count"] == 2
+    assert report["order_shapes"]["classic"] == [{"fields": {"sortOrder": 2}, "count": 1}]
+    assert report["order_shapes"]["strength_summary"] == [{"fields": {}, "count": 1}]
+    assert report["order_shapes"]["strength_detail"] == [{
+        "fields": {"orderOnDay": None, "displayOrder": {"type": "str"}}, "count": 1}]
+    assert "private data" not in str(report)
+    assert client.writes == [] and all(m == "GET" for m, _, _ in native.calls)

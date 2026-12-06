@@ -193,7 +193,7 @@ def _emit(stage: str, result: dict[str, Any]) -> dict[str, Any]:
               "counts": result.get("counts"), "create_calls_this_run": result.get("create_calls_this_run", 0),
               "verified_ids_count": len(result.get("created_ids", {}))}
     for key in ("ready", "source_digest", "error_code", "next_step", "source_verified", "outside_verified",
-                "create_attempts"):
+                "create_attempts", "provider_contract"):
         if key in result:
             output[key] = result[key]
     if result.get("status") not in ("PREVIEW", "DONE_VERIFIED"):
