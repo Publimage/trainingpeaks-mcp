@@ -439,3 +439,13 @@ def test_bad_library_pagination_fails_without_read(wired, offset, limit):
     ))
     assert result["error_code"] == "VALIDATION_ERROR"
     assert not n.reads and not n.posts
+
+
+def test_description_only_does_not_silently_sync_a_title(wired):
+    n, _, _ = wired
+    n.items[0]["workout"]["title"] = "Legacy"
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), description="Neutral reusable instruction",
+    ))
+    assert result["error_code"] == "TEMPLATE_TITLE_MISMATCH"
+    assert not n.posts
