@@ -351,6 +351,8 @@ async def tp_get_library_items(
 
     async with TPClient() as client:
         if native_strength:
+            if not full_details and offset == 0 and limit is None:
+                return await get_native_strength_library_items(client, int(validated.workout_id))
             return await get_native_strength_library_items(
                 client, int(validated.workout_id), full_details=full_details,
                 offset=offset, limit=limit,
