@@ -215,15 +215,23 @@ def _parent(item: TransferItem, entries: dict[str, Any]) -> str | None:
     return note["target_id"]
 
 
-def _matches(request: TransferRequest, item: TransferItem, row: dict[str, Any], parent: str | None) -> bool:
+def _content_matches(gateway: Gateway, item: TransferItem, actual: dict[str, Any]) -> bool:
+    if _json(actual) == _json(item.content):
+        return True
+    compare = getattr(gateway, "content_equivalent", None)
+    return callable(compare) and compare(item, actual) is True
+
+
+def _matches(request: TransferRequest, item: TransferItem, row: dict[str, Any],
+             parent: str | None, gateway: Gateway) -> bool:
     target, hidden = _schedule(request, item)
     return (row["kind"] == item.kind and row["date"] == target and row["order"] == item.order
-            and row["hidden"] == hidden and _json(row["content"]) == _json(item.content)
+            and row["hidden"] == hidden and _content_matches(gateway, item, row["content"])
             and (None if row.get("parent_id") is None else str(row["parent_id"])) == parent)
 
 
 def _accounted(request: TransferRequest, items: list[TransferItem], rows: list[dict[str, Any]],
-               entries: dict[str, Any], *, allow_new: bool = False) -> None:
+               entries: dict[str, Any], gateway: Gateway, *, allow_new: bool = False) -> None:
     owned: set[tuple[str, str]] = set()
     for item in items:
         entry = entries.get(_key(item), {})
@@ -233,7 +241,7 @@ def _accounted(request: TransferRequest, items: list[TransferItem], rows: list[d
         _need(identity not in owned, "JOURNAL_CONFLICT", "Two source objects map to the same destination.")
         owned.add(identity)
         match = [r for r in rows if (r["kind"], str(r["id"])) == identity]
-        _need(len(match) == 1 and _matches(request, item, match[0], _parent(item, entries)),
+        _need(len(match) == 1 and _matches(request, item, match[0], _parent(item, entries), gateway),
               "DESTINATION_DRIFT", "A transferred object is missing or differs from the source.")
     if not allow_new:
         _need({(r["kind"], str(r["id"])) for r in rows} == owned,
@@ -396,8 +404,10 @@ async def inspect_transfer(request: TransferRequest, gateway: Gateway,
                     report["detail_error"] = exc.code
                 except Exception:
                     report["detail_error"] = "READ_FAILED"
-            report["status"] = ("EXACT_MATCH" if len(match) == 1 and not report["inventory_differences"]
-                                else "DIFFERENT_OR_MISSING")
+            if len(match) == 1 and _matches(bound, item, match[0], parent, gateway):
+                report["status"] = "EXACT_MATCH" if not report["inventory_differences"] else "EQUIVALENT_DERIVED"
+            else:
+                report["status"] = "DIFFERENT_OR_MISSING"
         reports.append(report)
     return _summary(bound, snapshot, "PREVIEW", journal, ready=False,
                     source_verified=await gateway.verify_source(snapshot),
@@ -515,7 +525,7 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
                 if entry["state"] == "VERIFIED":
                     _id(entry.get("target_id"))
                     continue
-            _accounted(request, items, rows, entries, allow_new=entry is not None)
+            _accounted(request, items, rows, entries, gateway, allow_new=entry is not None)
             parent = _parent(item, entries)
             if entry is None:
                 entry = {"state": "INTENT", "baseline": [[r["kind"], str(r["id"])] for r in rows]}
@@ -537,7 +547,7 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
                         try:
                             row = await read_one(request, item, entry["returned_id"], parent)
                             _validate_rows(request, snapshot, [row])
-                            _need(str(row["id"]) == entry["returned_id"] and _matches(request, item, row, parent),
+                            _need(str(row["id"]) == entry["returned_id"] and _matches(request, item, row, parent, gateway),
                                   "READBACK_MISMATCH", "Created object did not match its expected content.")
                             _need(not any((r["kind"], str(r["id"])) == (row["kind"], str(row["id"])) for r in rows),
                                   "DUPLICATE_TARGET", "Provider returned an already existing destination ID.")
@@ -556,7 +566,7 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
                   "JOURNAL_CORRUPT", "Missing pre-write inventory in the journal.")
             old_ids = {tuple(x) for x in baseline}
             matches = [r for r in rows if (r["kind"], str(r["id"])) not in old_ids
-                       and _matches(request, item, r, parent)
+                       and _matches(request, item, r, parent, gateway)
                        and ("returned_id" not in entry or str(r["id"]) == entry["returned_id"])]
             if len(matches) != 1:
                 entry["state"] = "UNCERTAIN"
@@ -565,9 +575,9 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
                                 next_step="Reconcile the uncertain object with the provider; it will not be retried.")
             entry.update(state="VERIFIED", target_id=str(matches[0]["id"]))
             _persist(path, journal)
-            _accounted(request, items, rows, entries)
+            _accounted(request, items, rows, entries, gateway)
         rows = await _inventory(request, snapshot, gateway)
-        _accounted(request, items, rows, entries)
+        _accounted(request, items, rows, entries, gateway)
         _need(len(entries) == len(items) and all(e["state"] == "VERIFIED" for e in entries.values()),
               "INCOMPLETE", "Not every source object has a verified destination.")
         _need(await gateway.verify_source(snapshot) is True, "SOURCE_CHANGED", "Source preservation failed.")

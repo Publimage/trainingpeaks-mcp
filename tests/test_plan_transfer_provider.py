@@ -14,6 +14,7 @@ from tp_mcp.tools.plan_transfer_provider import (
     OWNER_ID,
     TrainingPeaksTransferGateway,
     _classic,
+    _classic_content_equivalent,
     _native_payload,
     _note_orders,
     _pdf,
@@ -510,3 +511,19 @@ async def test_explicit_null_order_roundtrips_classic_and_native(setup_gateway):
     actual = await gateway.inventory(request)
     assert actual[0]["order"] is None
     assert await gateway.verify_source(snapshot)
+
+
+def test_derived_velocity_equivalence_is_narrow_and_mathematically_checked():
+    expected = _classic(classic(), source=True)
+    expected.update(totalTimePlanned=2 / 3, distancePlanned=1800, velocityPlanned=None)
+    actual = {**expected, "velocityPlanned": 0.75}
+    assert _classic_content_equivalent(expected, actual)
+    assert expected["velocityPlanned"] is None
+    assert not _classic_content_equivalent(expected, {**actual, "velocityPlanned": 0.76})
+    assert not _classic_content_equivalent(expected, {**actual, "description": "changed"})
+    assert not _classic_content_equivalent(expected, {**actual, "distancePlanned": 1850})
+    assert not _classic_content_equivalent({**expected, "velocityPlanned": 0.8}, actual)
+    assert not _classic_content_equivalent({**expected, "totalTimePlanned": None}, actual)
+    assert not _classic_content_equivalent(expected, {**actual, "velocityPlanned": True})
+    assert not _classic_content_equivalent({**expected, "totalTimePlanned": 0}, actual)
+    assert not _classic_content_equivalent(expected, {**actual, "velocityPlanned": float("inf")})
