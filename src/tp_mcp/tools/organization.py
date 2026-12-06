@@ -20,7 +20,7 @@ from typing import Any
 import asyncio
 import copy
 from datetime import date as calendar_date
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 
@@ -1060,6 +1060,18 @@ def _native_difference_paths(before: Any, after: Any, path: str = "workout") -> 
     return [] if before == after else [path]
 
 
+def _valid_native_rename_timestamp(before: Any, after: Any) -> bool:
+    """Only accept the observed, monotonic provider modification timestamp."""
+    if not isinstance(before, str) or not isinstance(after, str):
+        return False
+    try:
+        old = datetime.fromisoformat(before)
+        new = datetime.fromisoformat(after)
+        return new >= old
+    except (ValueError, TypeError):
+        return False
+
+
 async def rename_native_strength_library_item(
     client: TPClient,
     library_id: int,
@@ -1156,16 +1168,22 @@ async def rename_native_strength_library_item(
         ):
             return _error("PROVIDER_DRIFT", "Native library membership changed during rename.")
         target = verified[0]
-        if (
-            target.get("libraryId") != library_id
-            or target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate"
-            or target.get("workout") != baseline
-        ):
-            changed_paths = _native_difference_paths(baseline, target.get("workout"))
-            if target.get("libraryId") != library_id:
-                changed_paths.append("libraryId")
-            if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
-                changed_paths.append("workoutLibraryItemType")
+        changed_paths = _native_difference_paths(baseline, target.get("workout"))
+        if target.get("libraryId") != library_id:
+            changed_paths.append("libraryId")
+        if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
+            changed_paths.append("workoutLibraryItemType")
+        # Confirmed by the reversible LAB test: this single provider-managed
+        # root field advances after a title-only save. Never ignore nested IDs,
+        # prescription fields, or other metadata.
+        timestamp_changed = (
+            changed_paths == ["workout.lastUpdatedAt"]
+            and isinstance(target.get("workout"), dict)
+            and _valid_native_rename_timestamp(
+                baseline.get("lastUpdatedAt"), target["workout"].get("lastUpdatedAt"),
+            )
+        )
+        if changed_paths and not timestamp_changed:
             return _error(
                 "PROVIDER_DRIFT", "Native rename changed protected workout data.",
                 library_id=library_id, item_id=item_id,
@@ -1177,7 +1195,10 @@ async def rename_native_strength_library_item(
         if target.get("title") != new_title:
             return _error("AMBIGUOUS_WRITE" if response is None else "READBACK_FAILED",
                           "Native rename was not verified; do not retry blindly.")
-        return result(already_current=False)
+        return result(
+            already_current=False,
+            provider_updated_fields=["workout.lastUpdatedAt"] if timestamp_changed else [],
+        )
 
 
 async def _resolve_library_item(
