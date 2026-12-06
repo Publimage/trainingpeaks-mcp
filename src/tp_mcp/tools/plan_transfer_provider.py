@@ -229,7 +229,7 @@ def _classic_content_equivalent(expected: dict[str, Any], actual: dict[str, Any]
         return False
     distance, hours, velocity = (expected.get("distancePlanned"), expected.get("totalTimePlanned"),
                                  actual["velocityPlanned"])
-    if not all(type(v) in (int, float) and math.isfinite(v) and v > 0
+    if not all(type(v) in (int, float) and math.isfinite(cast(float, v)) and cast(float, v) > 0
                for v in (distance, hours, velocity)):
         return False
     if not math.isclose(cast(float, velocity), cast(float, distance) / (cast(float, hours) * 3600),
