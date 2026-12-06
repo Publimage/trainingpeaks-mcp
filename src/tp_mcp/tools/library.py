@@ -319,8 +319,11 @@ async def tp_get_libraries() -> dict[str, Any]:
         return {"libraries": libraries, "count": len(libraries)}
 
 
-async def tp_get_library_items(library_id: str, native_strength: bool = False) -> dict[str, Any]:
-    """List templates in a workout library.
+async def tp_get_library_items(
+    library_id: str, native_strength: bool = False,
+    full_details: bool = False, offset: int = 0, limit: int | None = None,
+) -> dict[str, Any]:
+    """List templates in a workout library; optionally return paginated full detail.
 
     Args:
         library_id: Library ID.
@@ -338,9 +341,22 @@ async def tp_get_library_items(library_id: str, native_strength: bool = False) -
             "message": msg,
         }
 
+    if (type(offset) is not int or offset < 0
+            or (limit is not None and (type(limit) is not int or limit <= 0))):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Offset must be non-negative and limit positive."}
+    # A default page size bounds the response, not the number of available models.
+    if full_details and limit is None:
+        limit = 25
+
     async with TPClient() as client:
         if native_strength:
-            return await get_native_strength_library_items(client, int(validated.workout_id))
+            if not full_details and offset == 0 and limit is None:
+                return await get_native_strength_library_items(client, int(validated.workout_id))
+            return await get_native_strength_library_items(
+                client, int(validated.workout_id), full_details=full_details,
+                offset=offset, limit=limit,
+            )
         athlete_id = await client.ensure_athlete_id()
         if not athlete_id:
             return {
@@ -359,8 +375,11 @@ async def tp_get_library_items(library_id: str, native_strength: bool = False) -
                 "message": response.message,
             }
 
-        data = response.data if isinstance(response.data, list) else []
-        items = [
+        if not isinstance(response.data, list):
+            return {"isError": True, "error_code": "API_ERROR",
+                    "message": "Unexpected classic library response."}
+        data = response.data
+        items = data if full_details else [
             {
                 "id": item.get("exerciseLibraryItemId", item.get("id")),
                 "name": item.get("itemName", item.get("name", "")),
@@ -371,6 +390,17 @@ async def tp_get_library_items(library_id: str, native_strength: bool = False) -
             for item in data
         ]
 
+        if full_details or offset or limit is not None:
+            try:
+                items.sort(key=lambda row: int(str(row.get("exerciseLibraryItemId", row.get("id")))))
+            except (TypeError, ValueError, AttributeError):
+                return {"isError": True, "error_code": "PROVIDER_DRIFT",
+                        "message": "Library item has invalid identity."}
+            total = len(items)
+            end = total if limit is None else offset + limit
+            page = items[offset:end]
+            return {"items": page, "count": len(page), "library_id": validated.workout_id,
+                    "total_count": total, "next_offset": end if end < total else None}
         return {
             "items": items,
             "count": len(items),
@@ -655,7 +685,7 @@ async def tp_update_library_item(
     workout_sub_type_id: int | None = None,
     distance_meters: float | None = None,
 ) -> dict[str, Any]:
-    """Edit a classic template or rename a native Strength template in place.
+    """Edit a classic template or edit a native Strength title/instructions in place.
 
     Args:
         library_id: Library ID.
@@ -722,9 +752,10 @@ async def tp_update_library_item(
             return await rename_native_strength_library_item(
                 client, lib_validated.workout_id, item_validated.workout_id, name,
                 title_only=all(value is None for value in (
-                    duration_hours, tss, description, structure, workout_type_id,
+                    duration_hours, tss, structure, workout_type_id,
                     workout_sub_type_id, distance_meters,
                 )),
+                description=description,
             )
 
         # Merge updates

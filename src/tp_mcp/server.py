@@ -1526,13 +1526,20 @@ TOOLS = [
     Tool(
         name="tp_get_library_items",
         description=(
-            "List the workout templates in one library (slim listing). library_id from tp_get_libraries. For a "
-            "template's full interval structure use tp_get_library_item. "
-            "Set native_strength to list native Strength Builder templates and their copy/move item IDs."
+            "List workout templates in one library. library_id from tp_get_libraries. "
+            "Set native_strength for native Strength Builder. Set full_details=true for full raw templates "
+            "with description and Builder, paginated by offset and limit (default page 25). "
+            "The response supplies total_count and next_offset when paginated."
         ),
         input_schema={
             "type": "object",
-            "properties": {"library_id": {"type": "string"}, "native_strength": {"type": "boolean"}},
+            "properties": {
+                "library_id": {"type": "string"},
+                "native_strength": {"type": "boolean"},
+                "full_details": {"type": "boolean"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1},
+            },
             "required": ["library_id"],
         },
     ),
@@ -2891,7 +2898,11 @@ async def _h_get_libs(args): return await tp_get_libraries()
 
 @_handler("tp_get_library_items")
 async def _h_get_lib_items(args):
-    return await tp_get_library_items(library_id=args["library_id"], native_strength=args.get("native_strength", False))
+    return await tp_get_library_items(
+        library_id=args["library_id"], native_strength=args.get("native_strength", False),
+        full_details=args.get("full_details", False), offset=args.get("offset", 0),
+        limit=args.get("limit"),
+    )
 
 @_handler("tp_get_ironman_publisher_status")
 async def _h_ironman_publisher_status(args):
