@@ -174,7 +174,9 @@ def _snapshot(request: TransferRequest, snapshot: PlanSnapshot) -> list[Transfer
                   "INVALID_PARENT", "Attachment date differs from its parent note.")
         else:
             _need(item.parent_source_id is None, "INVALID_PARENT", "Only attachments may have a parent.")
-    return sorted(snapshot.items, key=lambda x: (x.kind == "attachment", x.offset_days, _processing_order(x.order), _key(x)))
+    return sorted(snapshot.items, key=lambda x: (
+        x.kind == "attachment", x.offset_days, _processing_order(x.order), _key(x),
+    ))
 
 
 async def _inventory(request: TransferRequest, snapshot: PlanSnapshot, gateway: Gateway) -> list[dict[str, Any]]:
