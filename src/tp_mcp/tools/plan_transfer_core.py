@@ -308,7 +308,7 @@ def _diagnostic_value(value: Any) -> Any:
 def _row_differences(request: TransferRequest, item: TransferItem, row: dict[str, Any],
                      parent: str | None) -> list[dict[str, Any]]:
     target, hidden = _schedule(request, item)
-    expected = {"kind": item.kind, "date": target, "order": item.order, "hidden": hidden,
+    expected: dict[str, Any] = {"kind": item.kind, "date": target, "order": item.order, "hidden": hidden,
                 "parent_id": parent, "content": item.content}
     actual = {key: row.get(key) for key in expected}
     if actual["parent_id"] is not None:
@@ -363,7 +363,7 @@ async def inspect_transfer(request: TransferRequest, gateway: Gateway,
     entries = journal["entries"]
     _need(set(entries) <= {_key(i) for i in items}, "JOURNAL_CONFLICT", "Unknown journal items.")
     rows = await _inventory(bound, snapshot, gateway)
-    reports = []
+    reports: list[dict[str, Any]] = []
     read_one = getattr(gateway, "read_item", None)
     for item in items:
         key = _key(item)
@@ -384,7 +384,8 @@ async def inspect_transfer(request: TransferRequest, gateway: Gateway,
             _need([item.kind, target_id] not in baseline, "JOURNAL_CONFLICT", "Target predates write.")
             parent = _parent(item, entries)
             match = [row for row in rows if row["kind"] == item.kind and str(row["id"]) == target_id]
-            report["inventory_differences"] = _row_differences(bound, item, match[0], parent) if len(match) == 1 else None
+            report["inventory_differences"] = (
+                _row_differences(bound, item, match[0], parent) if len(match) == 1 else None)
             if callable(read_one):
                 try:
                     detail = await read_one(bound, item, target_id, parent)
@@ -395,7 +396,8 @@ async def inspect_transfer(request: TransferRequest, gateway: Gateway,
                     report["detail_error"] = exc.code
                 except Exception:
                     report["detail_error"] = "READ_FAILED"
-            report["status"] = "EXACT_MATCH" if len(match) == 1 and not report["inventory_differences"] else "DIFFERENT_OR_MISSING"
+            report["status"] = ("EXACT_MATCH" if len(match) == 1 and not report["inventory_differences"]
+                                else "DIFFERENT_OR_MISSING")
         reports.append(report)
     return _summary(bound, snapshot, "PREVIEW", journal, ready=False,
                     source_verified=await gateway.verify_source(snapshot),
