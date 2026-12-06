@@ -1013,7 +1013,7 @@ async def get_native_strength_library_items(
             "block_count": len(workout.get("blocks") or []),
         })
     if full_details or offset or limit is not None:
-        items.sort(key=lambda row: int(row.get("id") if full_details else row["item_id"]))
+        items.sort(key=lambda row: int(str(row.get("id") if full_details else row["item_id"])))
         total = len(items)
         end = total if limit is None else offset + limit
         page = items[offset:end]
@@ -1148,6 +1148,8 @@ async def rename_native_strength_library_item(
         new_title = name.strip() if name is not None else source.get("title")
         if not isinstance(new_title, str) or not new_title.strip():
             return _error("PROVIDER_DRIFT", "Native template lacks its wrapper title.")
+        if name is None and workout.get("title") != new_title:
+            return _error("TEMPLATE_TITLE_MISMATCH", "Specify the title explicitly to synchronize it before editing instructions.")
         if description is not None:
             if not isinstance(description, str) or not description.strip():
                 return _error("VALIDATION_ERROR", "Native instructions must not be empty.")
@@ -1222,7 +1224,7 @@ async def rename_native_strength_library_item(
         if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
             changed_paths.append("workoutLibraryItemType")
         # Confirmed by the reversible LAB test: this single provider-managed
-        # root field advances after a title-only save. Never ignore nested IDs,
+        # root field advances after a native template save. Never ignore nested IDs,
         # prescription fields, or other metadata.
         timestamp_changed = (
             changed_paths == ["workout.lastUpdatedAt"]
