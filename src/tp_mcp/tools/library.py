@@ -16,6 +16,7 @@ from tp_mcp.tools.exercise_media_gate import (
     normalize_media_sport,
 )
 from tp_mcp.tools.organization import (
+    get_native_strength_library_item,
     get_native_strength_library_items,
     rename_native_strength_library_item,
     schedule_native_strength_template,
@@ -378,7 +379,7 @@ async def tp_get_library_items(library_id: str, native_strength: bool = False) -
 
 
 async def tp_get_library_item(library_id: str, item_id: str) -> dict[str, Any]:
-    """Get full template details including structure.
+    """Get full classic or native Strength template details including structure.
 
     Args:
         library_id: Library ID.
@@ -425,11 +426,12 @@ async def tp_get_library_item(library_id: str, item_id: str) -> dict[str, Any]:
             if iid == item_validated.workout_id:
                 return {"item": item}
 
-        return {
-            "isError": True,
-            "error_code": "NOT_FOUND",
-            "message": f"Item {item_validated.workout_id} not found in library {lib_validated.workout_id}.",
-        }
+        if not isinstance(response.data, list):
+            return {"isError": True, "error_code": "API_ERROR",
+                    "message": "Unexpected classic library response."}
+        return await get_native_strength_library_item(
+            client, lib_validated.workout_id, item_validated.workout_id,
+        )
 
 
 async def tp_create_library(name: str) -> dict[str, Any]:

@@ -1006,6 +1006,60 @@ async def get_native_strength_library_items(
     return {"library_id": str(library_id), "count": len(items), "items": items}
 
 
+async def get_native_strength_library_item(
+    client: TPClient, library_id: int, item_id: int,
+) -> dict[str, Any]:
+    """Read the exact native template, including its complete prescription."""
+    http, headers, err = await _native_session(client)
+    if err or http is None or headers is None:
+        return err or _error("AUTH_INVALID", "Native library session unavailable.")
+    async with http:
+        rows, err = await _read_native_items_http(http, headers, library_id)
+    if err:
+        return err
+    matches = [row for row in rows or [] if _native_item_id(row) == item_id]
+    if not matches:
+        return _error("NOT_FOUND", f"Item {item_id} not found in library {library_id}.")
+    if len(matches) != 1:
+        return _error("PROVIDER_DRIFT", "Native template identity is ambiguous.")
+    item = matches[0]
+    workout = item.get("workout")
+    if (
+        item.get("libraryId") != library_id
+        or item.get("workoutLibraryItemType") != "ActivityWorkoutTemplate"
+        or not isinstance(workout, dict)
+        or workout.get("workoutType") != "StructuredStrength"
+        or workout.get("calendarId") is not None
+        or workout.get("prescribedDate") is not None
+    ):
+        return _error("PROVIDER_DRIFT", "Target is not an undated native Strength template.")
+    return {"item": item, "kind": "native_strength"}
+
+
+def _native_difference_paths(before: Any, after: Any, path: str = "workout") -> list[str]:
+    """Return only changed field paths; never disclose prescription values."""
+    if type(before) is not type(after):
+        return [path]
+    if isinstance(before, dict) and isinstance(after, dict):
+        changes: list[str] = []
+        for key in sorted(set(before) | set(after)):
+            child = f"{path}.{key}"
+            if key not in before or key not in after:
+                changes.append(child)
+            else:
+                changes.extend(_native_difference_paths(before[key], after[key], child))
+        return changes
+    if isinstance(before, list) and isinstance(after, list):
+        if len(before) != len(after):
+            return [f"{path}.length"]
+        return [
+            change
+            for index, (left, right) in enumerate(zip(before, after, strict=True))
+            for change in _native_difference_paths(left, right, f"{path}[{index}]")
+        ]
+    return [] if before == after else [path]
+
+
 async def rename_native_strength_library_item(
     client: TPClient,
     library_id: int,
@@ -1107,7 +1161,19 @@ async def rename_native_strength_library_item(
             or target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate"
             or target.get("workout") != baseline
         ):
-            return _error("PROVIDER_DRIFT", "Native rename changed protected workout data.")
+            changed_paths = _native_difference_paths(baseline, target.get("workout"))
+            if target.get("libraryId") != library_id:
+                changed_paths.append("libraryId")
+            if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
+                changed_paths.append("workoutLibraryItemType")
+            return _error(
+                "PROVIDER_DRIFT", "Native rename changed protected workout data.",
+                library_id=library_id, item_id=item_id,
+                title_applied=target.get("title") == new_title,
+                changed_field_count=len(changed_paths),
+                changed_fields=changed_paths[:100],
+                readback_verified=False,
+            )
         if target.get("title") != new_title:
             return _error("AMBIGUOUS_WRITE" if response is None else "READBACK_FAILED",
                           "Native rename was not verified; do not retry blindly.")

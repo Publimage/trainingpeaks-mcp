@@ -228,3 +228,55 @@ def test_classic_read_failure_never_falls_back(wired):
     c.deny = True
     assert rename()["isError"]
     assert not sessions and not n.posts and not c.puts
+
+
+def test_full_native_library_reader_returns_exact_prescription(wired):
+    n, c, _ = wired
+    expected = copy.deepcopy(n.items[0])
+    result = asyncio.run(library.tp_get_library_item(str(LID), str(IID)))
+    assert result == {"item": expected, "kind": "native_strength"}
+    assert not n.posts and not c.puts
+
+
+def test_full_classic_library_reader_preserved(wired):
+    n, c, sessions = wired
+    item = {"exerciseLibraryItemId": IID, "itemName": "Classic"}
+    c.items = [item]
+    assert asyncio.run(library.tp_get_library_item(str(LID), str(IID))) == {"item": item}
+    assert not sessions and not n.posts
+
+
+def test_native_reader_rejects_wrong_surface(wired):
+    n, _, _ = wired
+    n.items[0]["workout"]["calendarId"] = 42
+    result = asyncio.run(library.tp_get_library_item(str(LID), str(IID)))
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert not n.posts
+
+
+def test_native_reader_does_not_fallback_after_classic_error(wired):
+    n, c, sessions = wired
+    c.deny = True
+    result = asyncio.run(library.tp_get_library_item(str(LID), str(IID)))
+    assert result["isError"]
+    assert not sessions and not n.posts
+
+
+def test_rename_drift_reports_fields_and_applied_title_without_values(wired):
+    n, _, _ = wired
+    n.mode = "drift"
+    result = rename()
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert result["title_applied"] is True
+    assert result["readback_verified"] is False
+    assert result["changed_fields"] == [
+        "workout.blocks[0].prescriptions[0].coachNotes"
+    ]
+    assert len(n.posts) == 1 and n.reads == 2
+
+
+def test_native_diff_reports_missing_and_nested_fields():
+    assert organization._native_difference_paths(
+        {"blocks": [{"id": 1}], "duration": 30},
+        {"blocks": [{"id": 2}], "new": None},
+    ) == ["workout.blocks[0].id", "workout.duration", "workout.new"]
