@@ -17,7 +17,10 @@ from pathlib import Path
 from contextlib import contextmanager
 from typing import Any, Protocol
 
-from scripts.ironman_jobs.ironman_file_lock import FileLockBusy, exclusive_file_lock
+if __package__:
+    from .ironman_file_lock import FileLockBusy, exclusive_file_lock
+else:
+    from ironman_file_lock import FileLockBusy, exclusive_file_lock
 
 
 SCHEMA = "IRONMAN_PLAN_PATCH_V1"
