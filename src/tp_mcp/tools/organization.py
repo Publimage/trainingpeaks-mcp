@@ -1020,6 +1020,8 @@ async def rename_native_strength_library_item(
     Other native mutation fields are deliberately unsupported here.
     """
     user = await client._get_user_data()
+    if not isinstance(user, dict):
+        return _error("AUTH_INVALID", "Could not resolve authenticated library owner.")
     try:
         owner = int(user["personId"])
     except (TypeError, KeyError, ValueError):
