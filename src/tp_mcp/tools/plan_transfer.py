@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from tp_mcp.tools.plan_transfer_core import TransferError, TransferRequest, transfer
+from tp_mcp.tools.plan_transfer_core import TransferError, TransferRequest, inspect_transfer, transfer
 from tp_mcp.tools.plan_transfer_provider import TrainingPeaksTransferGateway
 
 
@@ -48,7 +48,8 @@ async def tp_copy_training_plan_to_athlete(
     )
     try:
         async with TrainingPeaksTransferGateway() as gateway:
-            result = await transfer(request, gateway, _state_directory(), execute=execute)
+            result = (await transfer(request, gateway, _state_directory(), execute=True) if execute
+                      else await inspect_transfer(request, gateway, _state_directory()))
             result.update({
                 "success": result.get("status") in {"PREVIEW", "DONE_VERIFIED"},
                 "copy_mode": "independent_calendar_objects",

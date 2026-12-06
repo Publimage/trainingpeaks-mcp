@@ -298,6 +298,111 @@ def _read_journal(path: Path) -> dict[str, Any]:
     return value
 
 
+def _diagnostic_value(value: Any) -> Any:
+    """Safe metadata only: no workout descriptions, URLs or provider secrets."""
+    if value is None or type(value) in (bool, int, float):
+        return value
+    return {"type": type(value).__name__, "sha256": _sha(value)}
+
+
+def _row_differences(request: TransferRequest, item: TransferItem, row: dict[str, Any],
+                     parent: str | None) -> list[dict[str, Any]]:
+    target, hidden = _schedule(request, item)
+    expected = {"kind": item.kind, "date": target, "order": item.order, "hidden": hidden,
+                "parent_id": parent, "content": item.content}
+    actual = {key: row.get(key) for key in expected}
+    if actual["parent_id"] is not None:
+        actual["parent_id"] = str(actual["parent_id"])
+    differences: list[dict[str, Any]] = []
+    for key in expected:
+        if key == "content":
+            old, new = expected[key], actual[key]
+            if isinstance(new, dict):
+                for name in sorted(set(old) | set(new)):
+                    if name not in old or name not in new or _json(old[name]) != _json(new[name]):
+                        differences.append({
+                            "field": "content." + name,
+                            "source": _diagnostic_value(old[name]) if name in old else {"missing": True},
+                            "target": _diagnostic_value(new[name]) if name in new else {"missing": True},
+                        })
+                continue
+        if _json(expected[key]) != _json(actual[key]):
+            differences.append({"field": key, "source": _diagnostic_value(expected[key]),
+                                "target": _diagnostic_value(actual[key])})
+    return differences
+
+
+async def inspect_transfer(request: TransferRequest, gateway: Gateway,
+                           journal_dir: Path | str) -> dict[str, Any]:
+    """Read the exact existing request and provider objects, without any writes.
+
+    A returned destination ID is checked against the journal baseline and source
+    fingerprint. Missing IDs are not guessed. Reports expose only field names,
+    safe scalars and hashes; they never mark an item verified or create objects.
+    """
+    _request(request)
+    directory = Path(journal_dir).absolute()
+    _need(not any(p.is_symlink() for p in (directory, *directory.parents)),
+          "UNSAFE_JOURNAL", "Journal directory cannot contain symbolic links.")
+    path = directory / f"{_sha(request.request_id)}.json"
+    if not path.exists() and not path.is_symlink():
+        return await preview(request, gateway)
+    journal = _read_journal(path)
+    bound_request = journal["binding"].get("request", {})
+    digest = bound_request.get("expected_source_digest")
+    from dataclasses import replace
+    bound = replace(request, expected_source_digest=digest)
+    _request(bound)
+    _need(request.expected_source_digest in (None, digest) and asdict(bound) == bound_request,
+          "JOURNAL_CONFLICT", "Request differs from the original journal binding.")
+    snapshot = deepcopy(await gateway.preflight(bound))
+    items = _snapshot(bound, snapshot)
+    _need(snapshot.digest == digest and journal["binding"] == {
+        "request": asdict(bound), "source_fingerprint": _sha(asdict(snapshot)),
+        "day_count": snapshot.day_count}, "JOURNAL_CONFLICT", "Source or request changed.")
+    entries = journal["entries"]
+    _need(set(entries) <= {_key(i) for i in items}, "JOURNAL_CONFLICT", "Unknown journal items.")
+    rows = await _inventory(bound, snapshot, gateway)
+    reports = []
+    read_one = getattr(gateway, "read_item", None)
+    for item in items:
+        key = _key(item)
+        entry = entries.get(key)
+        if entry is None:
+            continue
+        _need(type(entry) is dict and entry.get("state") in ("VERIFIED", "INTENT", "UNCERTAIN"),
+              "JOURNAL_CORRUPT", "Unknown journal item state.")
+        target_id = entry.get("target_id") if entry["state"] == "VERIFIED" else entry.get("returned_id")
+        report: dict[str, Any] = {"source_key": key, "state": entry["state"], "target_id": target_id}
+        if target_id is None:
+            report["status"] = "IDENTITY_UNRESOLVED"
+        else:
+            target_id = _id(target_id)
+            baseline = entry.get("baseline", [])
+            _need(type(baseline) is list and all(type(x) is list and len(x) == 2 for x in baseline),
+                  "JOURNAL_CORRUPT", "Malformed pre-write baseline.")
+            _need([item.kind, target_id] not in baseline, "JOURNAL_CONFLICT", "Target predates write.")
+            parent = _parent(item, entries)
+            match = [row for row in rows if row["kind"] == item.kind and str(row["id"]) == target_id]
+            report["inventory_differences"] = _row_differences(bound, item, match[0], parent) if len(match) == 1 else None
+            if callable(read_one):
+                try:
+                    detail = await read_one(bound, item, target_id, parent)
+                    _validate_rows(bound, snapshot, [detail])
+                    _need(str(detail["id"]) == target_id, "TARGET_ID_INVALID", "Detail returned another ID.")
+                    report["detail_differences"] = _row_differences(bound, item, detail, parent)
+                except TransferError as exc:
+                    report["detail_error"] = exc.code
+                except Exception:
+                    report["detail_error"] = "READ_FAILED"
+            report["status"] = "EXACT_MATCH" if len(match) == 1 and not report["inventory_differences"] else "DIFFERENT_OR_MISSING"
+        reports.append(report)
+    return _summary(bound, snapshot, "PREVIEW", journal, ready=False,
+                    source_verified=await gateway.verify_source(snapshot),
+                    reconciliation={"journal_state": journal.get("state"), "target_count": len(rows),
+                                    "entries": reports}, create_calls_this_run=0)
+
+
 def _check_reservations(directory: Path, own_path: Path, request: TransferRequest, snapshot: PlanSnapshot) -> None:
     """Pending provider writes reserve their range even when it still reads empty."""
     start = _day(request.start_date)
