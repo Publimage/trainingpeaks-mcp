@@ -233,6 +233,7 @@ def test_cross_process_execution_lock(tmp_path):
     spec = manifest()
     ledger = tmp_path / "journal.json"
     lock = ledger.parent / (ledger.name + ".lock")
+    lock.touch(mode=0o600, exist_ok=False)
     with lock.open("w") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(PlanPatchStop, match="ANOTHER_PLAN_BATCH_RUNNING"):

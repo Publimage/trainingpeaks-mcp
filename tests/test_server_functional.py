@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from tp_mcp.client.http import APIResponse
-from tp_mcp.server import call_tool, list_tools
+from tp_mcp.server import _TOOL_HANDLERS, call_tool, list_tools
 
 
 def _parse_result(text_contents: list) -> dict:
@@ -130,9 +130,8 @@ class TestListTools:
             "tp_apply_training_plan",
         }
         assert v2_tools.issubset(names)
-        # Tool inventory grows as optional integrations are added.
-        # Unique names are the invariant, not a frozen inventory count.
         assert len(names) == len(tools)
+        assert names == set(_TOOL_HANDLERS)
         assert "tp_attach_native_note_pdf" in names
 
     @pytest.mark.asyncio
