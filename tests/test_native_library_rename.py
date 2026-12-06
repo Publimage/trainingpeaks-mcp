@@ -154,6 +154,15 @@ def test_native_preflight_rejects_unsafe_edits(wired, title, fields, error):
     assert not n.posts
 
 
+def test_missing_owner_never_mutates(wired, monkeypatch):
+    n, c, sessions = wired
+    async def missing_owner():
+        return None
+    monkeypatch.setattr(c, "_get_user_data", missing_owner)
+    assert rename()["error_code"] == "AUTH_INVALID"
+    assert not n.posts and not sessions
+
+
 def test_wrong_owner_never_mutates(wired):
     n, c, sessions = wired
     c.owner = OWNER + 1
