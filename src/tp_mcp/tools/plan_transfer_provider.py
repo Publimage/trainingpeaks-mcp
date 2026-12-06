@@ -81,7 +81,7 @@ def _rows(data: Any, code: str) -> list[dict[str, Any]]:
 
 def _order_fields(row: dict[str, Any]) -> dict[str, Any]:
     """Only non-sensitive ordering metadata; no raw provider objects or text."""
-    fields = {}
+    fields: dict[str, Any] = {}
     for key in ("orderOnDay", "sortOrder", "order", "sortOrderOnDay", "orderIndex",
                 "sortIndex", "displayOrder", "sequence", "position"):
         if key not in row:
