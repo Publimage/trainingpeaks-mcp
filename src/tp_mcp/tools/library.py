@@ -15,7 +15,11 @@ from tp_mcp.tools.exercise_media_gate import (
     assert_exercise_media_ready,
     normalize_media_sport,
 )
-from tp_mcp.tools.organization import get_native_strength_library_items, schedule_native_strength_template
+from tp_mcp.tools.organization import (
+    get_native_strength_library_items,
+    rename_native_strength_library_item,
+    schedule_native_strength_template,
+)
 
 logger = logging.getLogger("tp-mcp")
 
@@ -649,7 +653,7 @@ async def tp_update_library_item(
     workout_sub_type_id: int | None = None,
     distance_meters: float | None = None,
 ) -> dict[str, Any]:
-    """Edit a workout template.
+    """Edit a classic template or rename a native Strength template in place.
 
     Args:
         library_id: Library ID.
@@ -708,11 +712,18 @@ async def tp_update_library_item(
                 break
 
         if existing is None:
-            return {
-                "isError": True,
-                "error_code": "NOT_FOUND",
-                "message": f"Item {item_validated.workout_id} not found.",
-            }
+            # Only a successful classic read can route to native Strength.
+            # Do not retry denied/failed classic operations on another backend.
+            if not isinstance(get_response.data, list):
+                return {"isError": True, "error_code": "API_ERROR",
+                        "message": "Unexpected classic library response."}
+            return await rename_native_strength_library_item(
+                client, lib_validated.workout_id, item_validated.workout_id, name,
+                title_only=all(value is None for value in (
+                    duration_hours, tss, description, structure, workout_type_id,
+                    workout_sub_type_id, distance_meters,
+                )),
+            )
 
         # Merge updates
         if distance_meters is not None:
