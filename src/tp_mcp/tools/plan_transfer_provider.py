@@ -79,10 +79,49 @@ def _rows(data: Any, code: str) -> list[dict[str, Any]]:
     return data
 
 
+def _order_fields(row: dict[str, Any]) -> dict[str, Any]:
+    """Only non-sensitive ordering metadata; no raw provider objects or text."""
+    fields = {}
+    for key in ("orderOnDay", "sortOrder", "order", "sortOrderOnDay", "orderIndex",
+                "sortIndex", "displayOrder", "sequence", "position"):
+        if key not in row:
+            continue
+        value = row[key]
+        fields[key] = (value if type(value) is int or value is None
+                       else {"type": type(value).__name__})
+    return fields
+
+
 def _order(row: dict[str, Any]) -> int:
     value = row.get("orderOnDay")
-    _need(type(value) is int and value >= 0, "ORDER_NOT_READABLE")
-    return cast(int, value)
+    if type(value) is not int or value < 0:
+        error = TransferError("ORDER_NOT_READABLE", "order not readable")
+        error.progress = {"provider_contract": {"order_fields": _order_fields(row)}}
+        raise error
+    return value
+
+
+def _audit_source_orders(classic: list[dict[str, Any]],
+                         strength: list[tuple[dict[str, Any], dict[str, Any]]]) -> None:
+    """Report all source ordering shapes before any writes; never invent order."""
+    groups: dict[str, dict[str, int]] = {"classic": {}, "strength_summary": {}, "strength_detail": {}}
+    for kind, rows in (("classic", classic),
+                       ("strength_summary", [summary for summary, _ in strength]),
+                       ("strength_detail", [detail for _, detail in strength])):
+        for row in rows:
+            shape = _json(_order_fields(row))
+            groups[kind][shape] = groups[kind].get(shape, 0) + 1
+    invalid = [row for row in classic + [detail for _, detail in strength]
+               if type(row.get("orderOnDay")) is not int or row["orderOnDay"] < 0]
+    if invalid:
+        error = TransferError("ORDER_NOT_READABLE", "source order not readable")
+        error.progress = {"provider_contract": {
+            "invalid_workout_count": len(invalid),
+            "order_shapes": {kind: [{"fields": json.loads(shape), "count": count}
+                                    for shape, count in sorted(shapes.items())]
+                             for kind, shapes in groups.items()},
+        }}
+        raise error
 
 
 def _note_time(row: dict[str, Any]) -> str:
@@ -355,6 +394,14 @@ class TrainingPeaksTransferGateway:
         _need(not events, "UNSUPPORTED_SOURCE_EVENTS")
         count = plan.get("workoutCount")
         _need(type(count) is int and count == len(classic) + len(strength), "SOURCE_WORKOUT_COUNT_MISMATCH")
+        native_details = []
+        for summary in strength:
+            wid = _identity(summary, "id", "workoutId")
+            row = await self._native("GET", f"/rx/activity/v1/workouts/{wid}")
+            _need(isinstance(row, dict) and _identity(row, "id") == wid
+                  and row.get("calendarId") == calendar, "SOURCE_STRENGTH_IDENTITY")
+            native_details.append((summary, row))
+        _audit_source_orders(classic, native_details)
         items: list[TransferItem] = []
         source_visibility: list[tuple[str, str, Any]] = []
         for row in classic:
@@ -363,11 +410,8 @@ class TrainingPeaksTransferGateway:
             _need(0 <= offset < span, "SOURCE_DATE_OUTSIDE_PLAN")
             items.append(TransferItem("classic", wid, offset, _order(row), _classic(row, source=True)))
             source_visibility.append(("classic", wid, row.get("isHidden")))
-        for summary in strength:
-            wid = _identity(summary, "id", "workoutId")
-            row = await self._native("GET", f"/rx/activity/v1/workouts/{wid}")
-            _need(isinstance(row, dict) and _identity(row, "id") == wid
-                  and row.get("calendarId") == calendar, "SOURCE_STRENGTH_IDENTITY")
+        for _, row in native_details:
+            wid = _identity(row, "id")
             offset = (_day(row.get("prescribedDate")) - anchor).days
             _need(0 <= offset < span, "SOURCE_DATE_OUTSIDE_PLAN")
             items.append(TransferItem("strength", wid, offset, _order(row), _strength(row, source=True)))
