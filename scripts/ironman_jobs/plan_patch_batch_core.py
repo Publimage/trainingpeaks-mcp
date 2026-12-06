@@ -15,9 +15,9 @@ import os
 import tempfile
 from pathlib import Path
 from contextlib import contextmanager
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-if __package__:
+if TYPE_CHECKING or __package__:
     from .ironman_file_lock import FileLockBusy, exclusive_file_lock
 else:
     from ironman_file_lock import FileLockBusy, exclusive_file_lock
