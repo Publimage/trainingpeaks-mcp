@@ -10,6 +10,7 @@ from tp_mcp.tools.plan_transfer_core import (
     TransferError,
     TransferItem,
     TransferRequest,
+    inspect_transfer,
     preview,
     transfer,
 )
@@ -330,3 +331,22 @@ async def test_notes_cannot_use_unset_ordinal(tmp_path):
     with pytest.raises(TransferError, match="order is malformed"):
         await transfer(request(), gateway, tmp_path, execute=True)
     assert not gateway.calls
+
+
+@pytest.mark.asyncio
+async def test_readonly_reconciliation_reports_all_fields_without_recreating(tmp_path):
+    gateway = FakeGateway()
+    gateway.mode = "bad-readback"
+    result = await transfer(request(), gateway, tmp_path, execute=True)
+    assert result["status"] == "UNCERTAIN" and len(gateway.calls) == 1
+    before = {path.name: path.read_bytes() for path in tmp_path.glob("*.json")}
+    inspected = await inspect_transfer(request(expected_source_digest=None), gateway, tmp_path)
+    assert inspected["status"] == "PREVIEW" and not inspected["ready"]
+    report = inspected["reconciliation"]["entries"][0]
+    assert report["state"] == "UNCERTAIN" and report["target_id"] == "target-1"
+    assert report["inventory_differences"] == report["detail_differences"]
+    assert report["inventory_differences"][0]["field"] == "content.title"
+    assert "Unexpected change" not in str(report)
+    assert inspected["source_verified"] and inspected["create_calls_this_run"] == 0
+    assert len(gateway.calls) == 1
+    assert before == {path.name: path.read_bytes() for path in tmp_path.glob("*.json")}

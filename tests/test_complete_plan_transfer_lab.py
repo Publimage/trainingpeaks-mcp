@@ -261,3 +261,15 @@ async def test_dynamic_attachment_count_and_read_only_replay(memory):
     assert len(memory.calls) == 85
     replay = await lab.run_verify()
     assert replay["create_calls_this_run"] == 0 and len(memory.calls) == 85
+
+
+@pytest.mark.asyncio
+async def test_lab_preview_inspects_existing_receipt_without_mutation(memory):
+    result = await lab.run_execute()
+    assert result["status"] == "DONE_VERIFIED"
+    calls = list(memory.calls)
+    inspected = await lab.run_preview()
+    assert inspected["status"] == "PREVIEW" and not inspected["ready"]
+    assert inspected["reconciliation"]["target_count"] == len(calls)
+    assert all(r["status"] == "EXACT_MATCH" for r in inspected["reconciliation"]["entries"])
+    assert memory.calls == calls and inspected["create_attempts"] == 0
