@@ -1122,7 +1122,7 @@ async def _create_native_strength_library_item(
     # The pending title is stable for this destination and intended title.
     # An interrupted copy is visible on the next preflight and never recreated.
     pending = "[MCP DRAFT] Strength " + hashlib.sha256(
-        f"{library_id}:{title.casefold()}".encode("utf-8")
+        f"{library_id}:{title.casefold()}".encode()
     ).hexdigest()[:20]
 
     def matches(row: dict[str, Any]) -> bool:
