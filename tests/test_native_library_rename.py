@@ -466,3 +466,114 @@ def test_description_only_does_not_silently_sync_a_title(wired):
     ))
     assert result["error_code"] == "TEMPLATE_TITLE_MISMATCH"
     assert not n.posts
+
+class NativeCreate(Native):
+    async def post(self, url, headers, json):
+        self.posts.append((url, copy.deepcopy(json)))
+        if url.endswith("/workoutLibrary/items/copy"):
+            if self.mode == "copy_denied":
+                return SimpleNamespace(status_code=403, is_success=False)
+            seed = copy.deepcopy(self.items[0])
+            seed.update(id=904, title=json["title"])
+            seed["workout"]["id"] = 125
+            self.items.append(seed)
+            if self.mode == "copy_timeout":
+                raise httpx.ReadTimeout("uncertain")
+            return SimpleNamespace(status_code=201, is_success=True)
+        assert url.endswith("/workoutLibrary/save")
+        if self.mode == "save_denied":
+            return SimpleNamespace(status_code=403)
+        target = copy.deepcopy(json)
+        for block in target["workout"]["blocks"]:
+            for prescription in block["prescriptions"]:
+                prescription["exercise"]["videoUrl"] = "https://youtu.be/example"
+        if self.mode == "save_drift":
+            target["workout"]["blocks"][0]["prescriptions"][0]["sets"][0]["parameterValues"][0][
+                "prescribedValue"
+            ] = "99"
+        self.items[-1] = target
+        if self.mode == "save_timeout":
+            raise httpx.ReadTimeout("uncertain")
+        return SimpleNamespace(status_code=200)
+
+
+@pytest.fixture
+def wired_create(monkeypatch):
+    native, classic = NativeCreate(), Classic()
+
+    async def access(client):
+        assert client is classic
+        return OWNER, "test-token", None
+
+    async def exercises(blocks, http, access):
+        assert http is native
+        return {"144": {"id": "144", "title": "Squat", "videoUrl": "https://youtu.be/example"}}
+
+    monkeypatch.setattr(library, "TPClient", lambda: classic)
+    monkeypatch.setattr(organization, "_access", access)
+    monkeypatch.setattr(organization.strength, "_resolve_block_exercises", exercises)
+    monkeypatch.setattr(organization.httpx, "AsyncClient", lambda **kwargs: native)
+    return native, classic
+
+
+def native_create(dry_run=None, **fields):
+    return asyncio.run(library.tp_create_library_item(
+        str(LID), "Forza | Squat 20'", strength_duration_seconds=1200,
+        strength_blocks=[{"type": "SingleExercise", "title": "Squat",
+                          "exercises": [{"id": "144", "notes": "Rest 60 s", "sets": [{"Reps": 6}]}]}],
+        seed_library_id=str(LID), seed_item_id=str(IID), description="Controlled movement",
+        dry_run=dry_run, **fields,
+    ))
+
+
+def test_native_library_creation_preview_is_default_and_read_only(wired_create):
+    native, classic = wired_create
+    result = native_create()
+    assert result["preflight_verified"] and result["provider_writes"] == 0
+    assert result["total_sets"] == 1
+    assert not native.posts and not classic.puts
+
+
+def test_native_library_creation_verifies_prescription_and_reuses_result(wired_create):
+    native, classic = wired_create
+    before = copy.deepcopy(native.items)
+    result = native_create(False)
+    again = native_create(False)
+    assert result["created"] and result["verified"] and result["item_id"] == 904
+    assert again["verified"] and not again["created"] and again["item_id"] == 904
+    assert native.items[:-1] == before
+    assert native.items[-1]["workout"]["prescribedDurationInSeconds"] == 1200
+    assert native.items[-1]["workout"]["prescribedDate"] is None
+    assert len(native.posts) == 2 and not classic.puts
+
+
+@pytest.mark.parametrize("mode,code,posts", [
+    ("copy_denied", "AUTH_OR_PERMISSION_DENIED", 1),
+    ("copy_timeout", "COPY_UNVERIFIED", 1),
+    ("save_denied", "AUTH_OR_PERMISSION_DENIED", 2),
+    ("save_drift", "READBACK_FAILED", 2),
+])
+def test_native_library_creation_refuses_unverified_mutations(wired_create, mode, code, posts):
+    native, _ = wired_create
+    native.mode = mode
+    result = native_create(False)
+    assert result["error_code"] == code
+    assert len(native.posts) == posts
+    if mode in {"copy_timeout", "save_denied"}:
+        assert native_create(False)["error_code"] == "NATIVE_CREATE_RECONCILIATION_REQUIRED"
+        assert len(native.posts) == posts
+
+
+def test_native_library_creation_reconciles_save_timeout_by_readback(wired_create):
+    native, _ = wired_create
+    native.mode = "save_timeout"
+    assert native_create(False)["verified"]
+    assert len(native.posts) == 2
+
+
+def test_native_library_creation_rejects_foreign_library_and_mixed_input(wired_create):
+    native, classic = wired_create
+    assert native_create(False, sport_family_id=2)["error_code"] == "VALIDATION_ERROR"
+    classic.owner = OWNER + 1
+    assert native_create(False)["error_code"] == "PROTECTED_RESOURCE"
+    assert not native.posts

@@ -17,6 +17,7 @@ from tp_mcp.tools.exercise_media_gate import (
     normalize_media_sport,
 )
 from tp_mcp.tools.organization import (
+    create_native_strength_library_item,
     get_native_strength_library_item,
     get_native_strength_library_items,
     rename_native_strength_library_item,
@@ -567,15 +568,21 @@ async def tp_delete_library(library_id: str) -> dict[str, Any]:
 async def tp_create_library_item(
     library_id: str,
     name: str,
-    sport_family_id: int,
-    sport_type_id: int,
+    sport_family_id: int | None = None,
+    sport_type_id: int | None = None,
     duration_hours: float | None = None,
     tss: float | None = None,
     description: str | None = None,
     structure: dict[str, Any] | None = None,
     distance_meters: float | None = None,
+    *,
+    strength_blocks: list[dict[str, Any]] | None = None,
+    strength_duration_seconds: int | None = None,
+    seed_library_id: str | None = None,
+    seed_item_id: str | None = None,
+    dry_run: bool | None = None,
 ) -> dict[str, Any]:
-    """Save a workout template to a library.
+    """Save a classic or native Strength template to a library.
 
     Args:
         library_id: Library ID.
@@ -600,6 +607,38 @@ async def tp_create_library_item(
             "error_code": "VALIDATION_ERROR",
             "message": msg,
         }
+
+    if strength_blocks is not None:
+        if (
+            not isinstance(strength_blocks, list) or not strength_blocks
+            or type(strength_duration_seconds) is not int or strength_duration_seconds <= 0
+            or not isinstance(name, str) or not name.strip()
+            or (description is not None and (not isinstance(description, str) or len(description) > 1000))
+            or not seed_library_id or not seed_item_id
+            or any(value is not None for value in (
+                sport_family_id, sport_type_id, duration_hours, tss, structure, distance_meters,
+            ))
+        ):
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Native Strength requires blocks, title and positive duration in seconds. "
+                               "Provide both seed IDs, use native fields and limit instructions to 1000 characters."}
+        try:
+            seed_library = WorkoutIdInput(workout_id=seed_library_id).workout_id
+            seed_item = WorkoutIdInput(workout_id=seed_item_id).workout_id
+        except (ValidationError, ValueError):
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Provide the library and item IDs of an existing native Strength seed."}
+        async with TPClient() as client:
+            return await create_native_strength_library_item(
+                client, lib_validated.workout_id, seed_library, seed_item, name.strip(),
+                strength_blocks, description, strength_duration_seconds, dry_run is not False,
+            )
+    if (
+        sport_family_id is None or sport_type_id is None
+        or any(value is not None for value in (strength_duration_seconds, seed_library_id, seed_item_id, dry_run))
+    ):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Classic templates require both sport IDs. Strength fields and dry_run are native-only."}
 
     try:
         assert_exercise_media_ready(
