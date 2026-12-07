@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any
 import asyncio
 import copy
+import hashlib
 import re
 from datetime import date as calendar_date
 from datetime import datetime, timedelta
@@ -26,7 +27,17 @@ from datetime import datetime, timedelta
 import httpx
 
 from tp_mcp.client import TPClient
-from tp_mcp.tools.strength import _access, _headers, STRENGTH_API_BASE
+from tp_mcp.tools.strength import (
+    STRENGTH_API_BASE,
+    ExerciseCatalogueError,
+    _access,
+    _assert_native_strength_media,
+    _build_strength_blocks,
+    _headers,
+    _recount,
+    _resolve_block_exercises,
+    _validate_blocks,
+)
 from tp_mcp.tools.exercise_media_gate import (
     ExerciseMediaGateError,
     assert_exercise_description_preserved,
@@ -645,6 +656,7 @@ _NATIVE_READ = "/rx/activity/v1/libraryContent/workoutLibrary/{library_id}"
 _NATIVE_COPY = "/rx/activity/v1/LibraryContent/workoutLibrary/items/copy"
 _NATIVE_SAVE = "/rx/activity/v1/libraryContent/workoutLibrary/save"
 _NATIVE_DELETE = "/rx/activity/v1/libraryContent/workoutLibrary/items/{item_id}"
+_NATIVE_CREATE_LOCK = asyncio.Lock()
 
 
 def _library_id(row: dict[str, Any]) -> int | None:
@@ -810,9 +822,13 @@ async def _read_native_items_http(
             f"Native Strength library read failed with HTTP {response.status_code}.",
         )
     try:
-        return _native_items(response.json()), None
+        raw = response.json()
     except ValueError:
         return None, _error("API_ERROR", "Native Strength library returned invalid JSON.")
+    rows = raw.get("data") if isinstance(raw, dict) else raw
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None, _error("API_ERROR", "Native Strength library returned an invalid inventory.")
+    return rows, None
 
 
 def _prescribed_blocks(value: Any) -> Any:
@@ -980,6 +996,234 @@ async def copy_native_strength_to_library(
             or _prescribed_blocks(target.get("blocks")) != _prescribed_blocks(source.get("blocks"))):
             return _error("READBACK_FAILED", "The copied prescription does not match the source.")
         return {**result, "item_id": _native_item_id(matches[0]), "verified": True}
+
+
+def _undated_strength_template(row: dict[str, Any], library_id: int) -> bool:
+    workout = row.get("workout")
+    return (
+        _native_item_id(row) is not None
+        and row.get("libraryId") == library_id
+        and row.get("workoutLibraryItemType") == "ActivityWorkoutTemplate"
+        and isinstance(workout, dict)
+        and workout.get("workoutType") == "StructuredStrength"
+        and workout.get("calendarId") is None
+        and workout.get("prescribedDate") is None
+        and isinstance(workout.get("blocks"), list)
+        and bool(workout["blocks"])
+        and not any(workout.get(key) for key in (
+            "completedDateTime", "completionSource", "executedDurationInSeconds",
+            "startDateTime", "prescribedStartTime", "files", "attachments",
+        ))
+        and not (workout.get("snapshot") or {}).get("completedSets")
+        and not any(
+            block.get("isComplete") or prescription.get("isComplete")
+            or strength_set.get("isComplete")
+            or any(value.get("executedValue") is not None for value in strength_set.get("parameterValues", []))
+            for block in workout["blocks"]
+            for prescription in block.get("prescriptions", [])
+            for strength_set in prescription.get("sets", [])
+        )
+    )
+
+
+def _authored_strength_blocks(
+    blocks: list[dict[str, Any]], catalogue: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Compare authored prescription, filtering server-generated instance IDs."""
+    result = []
+    for block in blocks:
+        exercises = []
+        for prescription in block["prescriptions"]:
+            exercise = prescription["exercise"]
+            exercise_id = str(exercise["id"])
+            media = catalogue[exercise_id] if catalogue is not None else exercise
+            exercises.append({
+                "id": exercise_id,
+                "title": exercise["title"],
+                "video": media.get("videoUrl"),
+                "notes": prescription.get("coachNotes"),
+                "sets": [
+                    sorted(
+                        (value["parameter"], str(value["prescribedValue"]))
+                        for value in strength_set["parameterValues"]
+                    )
+                    for strength_set in prescription["sets"]
+                ],
+            })
+        title = block.get("title")
+        if title is None and len(exercises) == 1 and block.get("blockType") == "SingleExercise":
+            title = exercises[0]["title"]
+        result.append({
+            "type": block["blockType"], "title": title,
+            "notes": block.get("coachNotes"), "exercises": exercises,
+        })
+    return result
+
+
+async def create_native_strength_library_item(
+    client: TPClient,
+    library_id: int,
+    seed_library_id: int,
+    seed_item_id: int,
+    title: str,
+    blocks: list[dict[str, Any]],
+    instructions: str | None,
+    duration_seconds: int,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Create an undated template through the proven native copy/save contract."""
+    invalid = _validate_blocks(blocks, allow_unresolved=True)
+    if invalid:
+        return _error("VALIDATION_ERROR", invalid)
+    user = await client._get_user_data()
+    owner = user.get("personId") if isinstance(user, dict) else None
+    if type(owner) is not int or owner <= 0:
+        return _error("AUTH_INVALID", "Could not resolve authenticated library owner.")
+    libraries, err = await _read_library_inventory(client)
+    if err:
+        return err
+    if any(_owned_library(libraries or [], lid, owner) is None for lid in (library_id, seed_library_id)):
+        return _error("PROTECTED_RESOURCE", "Destination and seed must be coach-owned libraries.")
+    _, token, err = await _access(client)
+    if err or not token:
+        return err or _error("AUTH_INVALID", "Native library session unavailable.")
+    async with httpx.AsyncClient(timeout=25, follow_redirects=False) as http:
+        headers = _headers(token)
+        try:
+            catalogue = await _resolve_block_exercises(blocks, http, token)
+            _assert_native_strength_media(blocks, catalogue)
+            native = _build_strength_blocks(blocks, catalogue)
+            expected = _authored_strength_blocks(native, catalogue)
+        except ExerciseCatalogueError as exc:
+            return _error("EXERCISE_CATALOGUE_UNAVAILABLE", str(exc))
+        except ExerciseMediaGateError as exc:
+            return _error("EXERCISE_MEDIA_NOT_READY", str(exc))
+        async with _NATIVE_CREATE_LOCK:
+            return await _create_native_strength_library_item(
+                http, headers, library_id, seed_library_id, seed_item_id, title,
+                native, expected, instructions, duration_seconds, dry_run,
+            )
+
+
+async def _create_native_strength_library_item(
+    http: httpx.AsyncClient,
+    headers: dict[str, str],
+    library_id: int,
+    seed_library_id: int,
+    seed_item_id: int,
+    title: str,
+    blocks: list[dict[str, Any]],
+    expected: list[dict[str, Any]],
+    instructions: str | None,
+    duration_seconds: int,
+    dry_run: bool,
+) -> dict[str, Any]:
+    meta = {"library_id": library_id, "title": title, "kind": "native_strength", "dry_run": dry_run}
+    # The pending title is stable for this destination and intended title.
+    # An interrupted copy is visible on the next preflight and never recreated.
+    pending = "[MCP DRAFT] Strength " + hashlib.sha256(
+        f"{library_id}:{title.casefold()}".encode("utf-8")
+    ).hexdigest()[:20]
+
+    def matches(row: dict[str, Any]) -> bool:
+        if not _undated_strength_template(row, library_id) or row.get("title") != title:
+            return False
+        workout = row["workout"]
+        try:
+            return (
+                workout.get("title") == title
+                and (workout.get("instructions") or None) == (instructions or None)
+                and workout.get("prescribedDurationInSeconds") == duration_seconds
+                and _authored_strength_blocks(workout["blocks"]) == expected
+            )
+        except (KeyError, TypeError, AttributeError):
+            return False
+
+    before, err = await _read_native_items_http(http, headers, library_id)
+    if err is not None or before is None:
+        return err or _error("API_ERROR", "Could not read destination.")
+    found = [row for row in before if str(row.get("title") or "").casefold() == title.casefold()]
+    if found:
+        if len(found) == 1 and matches(found[0]):
+            return {**meta, "item_id": _native_item_id(found[0]), "verified": True, "created": False}
+        return _error("ALREADY_EXISTS_IN_TARGET", "An existing template has the same title.")
+    drafts = [row for row in before if row.get("title") == pending]
+    if drafts:
+        return _error(
+            "NATIVE_CREATE_RECONCILIATION_REQUIRED",
+            "A pending copy already exists. Inspect it before another write.",
+            library_id=library_id, draft_item_ids=[_native_item_id(row) for row in drafts],
+        )
+
+    source, err = (before, None) if seed_library_id == library_id else await _read_native_items_http(
+        http, headers, seed_library_id,
+    )
+    if err is not None:
+        return err
+    seeds = [row for row in source or [] if _native_item_id(row) == seed_item_id]
+    if len(seeds) != 1 or not _undated_strength_template(seeds[0], seed_library_id):
+        return _error("SOURCE_UNVERIFIED", "Seed must be an undated native Strength template.")
+    if dry_run:
+        return {**meta, "seed_item_id": seed_item_id, "duration_seconds": duration_seconds,
+                "total_blocks": len(blocks), "total_sets": _recount(blocks)["totalSets"],
+                "provider_writes": 0, "preflight_verified": True}
+
+    def inventory(rows: list[dict[str, Any]]) -> dict[int | None, dict[str, Any]]:
+        return {_native_item_id(row): row for row in rows}
+
+    baseline = inventory(before)
+    if None in baseline or len(baseline) != len(before):
+        return _error("PROVIDER_DRIFT", "Destination inventory has invalid or duplicate IDs.")
+    try:
+        copy_response = await http.post(
+            STRENGTH_API_BASE + _NATIVE_COPY, headers=headers,
+            json={"libraryId": library_id, "workoutLibraryItemId": seed_item_id, "title": pending},
+        )
+    except httpx.RequestError:
+        copy_response = None
+    copied, err = await _read_native_items_http(http, headers, library_id)
+    new = [
+        row for row in copied or []
+        if row.get("title") == pending and _native_item_id(row) not in baseline
+    ]
+    draft_id = _native_item_id(new[0]) if len(new) == 1 else None
+    extra = {"library_id": library_id, "draft_title": pending, "draft_item_id": draft_id}
+    if copy_response is not None and copy_response.status_code in (401, 403):
+        return _error("AUTH_OR_PERMISSION_DENIED", "Native template copy was denied.", **extra)
+    if (
+        err is not None or copied is None or copy_response is None or not copy_response.is_success
+        or draft_id is None or not _undated_strength_template(new[0], library_id)
+        or len(copied) != len(before) + 1
+        or {k: v for k, v in inventory(copied).items() if k != draft_id} != baseline
+    ):
+        return _error("COPY_UNVERIFIED", "Native template copy was not verified. Do not retry blindly.", **extra)
+    draft = new[0]
+    workout = copy.deepcopy(draft["workout"])
+    workout.update(
+        title=title, instructions=instructions, blocks=blocks,
+        prescribedDurationInSeconds=duration_seconds, prescribedTss=None, prescribedIntensityFactor=None,
+        snapshot={**(workout.get("snapshot") or {}), **_recount(blocks)},
+    )
+    try:
+        saved = await http.post(
+            STRENGTH_API_BASE + _NATIVE_SAVE, headers=headers,
+            json={"id": draft["id"], "libraryId": library_id, "title": title,
+                  "workoutLibraryItemType": "ActivityWorkoutTemplate", "workout": workout},
+        )
+    except httpx.RequestError:
+        saved = None
+    after, err = await _read_native_items_http(http, headers, library_id)
+    if saved is not None and saved.status_code in (401, 403):
+        return _error("AUTH_OR_PERMISSION_DENIED", "Native template save was denied.", **extra)
+    actual = [row for row in after or [] if _native_item_id(row) == draft_id]
+    if (
+        err is not None or after is None or len(actual) != 1 or not matches(actual[0])
+        or actual[0]["workout"].get("id") != workout.get("id")
+        or len(after) != len(before) + 1
+        or {k: v for k, v in inventory(after).items() if k != draft_id} != baseline
+    ):
+        return _error("READBACK_FAILED", "Native template save was not verified. Do not retry blindly.", **extra)
+    return {**meta, "item_id": draft_id, "verified": True, "created": True}
 
 
 async def get_native_strength_library_items(
