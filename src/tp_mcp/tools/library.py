@@ -621,7 +621,7 @@ async def tp_create_library_item(
         ):
             return {"isError": True, "error_code": "VALIDATION_ERROR",
                     "message": "Native Strength requires blocks, title and positive duration in seconds. "
-                               "Provide both seed IDs, use native fields only and limit instructions to 1000 characters."}
+                               "Provide both seed IDs, use native fields and limit instructions to 1000 characters."}
         try:
             seed_library = WorkoutIdInput(workout_id=seed_library_id).workout_id
             seed_item = WorkoutIdInput(workout_id=seed_item_id).workout_id
