@@ -614,13 +614,14 @@ async def tp_create_library_item(
             or type(strength_duration_seconds) is not int or strength_duration_seconds <= 0
             or not isinstance(name, str) or not name.strip()
             or (description is not None and (not isinstance(description, str) or len(description) > 1000))
+            or not seed_library_id or not seed_item_id
             or any(value is not None for value in (
                 sport_family_id, sport_type_id, duration_hours, tss, structure, distance_meters,
             ))
         ):
             return {"isError": True, "error_code": "VALIDATION_ERROR",
                     "message": "Native Strength requires blocks, title and positive duration in seconds. "
-                               "Use native fields only and at most 1000 instruction characters."}
+                               "Provide both seed IDs, use native fields only and limit instructions to 1000 characters."}
         try:
             seed_library = WorkoutIdInput(workout_id=seed_library_id).workout_id
             seed_item = WorkoutIdInput(workout_id=seed_item_id).workout_id
