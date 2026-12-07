@@ -164,9 +164,11 @@ async def _prepare(
         if has_derived and changes.keys() & {"distancePlanned", "totalTimePlanned"}:
             changes.setdefault("velocityPlanned", source["velocityPlanned"])
         validate_reviewed_media_delta(raw, changes, surface="athlete-calendar:plan-revision")
-        delta = {field: {"before_sha256": _sha(local.get(field)), "after_sha256": _sha(value)}
-                 if field in _HASHED_DIFF_FIELDS else {"before": raw.get(field), "after": value}
-                 for field, value in changes.items()}
+        delta: dict[str, dict[str, Any]] = {
+            field: {"before_sha256": _sha(local.get(field)), "after_sha256": _sha(value)}
+            if field in _HASHED_DIFF_FIELDS else {"before": raw.get(field), "after": value}
+            for field, value in changes.items()
+        }
         entry.update(state="READY", changes=changes, delta=delta, conflicts=conflicts, next_base=next_base,
                      before=_fingerprint(raw, old_derived), after=_fingerprint({**raw, **changes}, new_derived),
                      old_derived=old_derived, new_derived=new_derived)
