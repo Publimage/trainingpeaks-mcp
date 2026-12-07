@@ -468,6 +468,40 @@ def _build_strength_blocks(
     return blocks_out
 
 
+def _authored_strength_blocks(
+    blocks: list[dict[str, Any]], catalogue: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Compare authored prescription, filtering server-generated instance IDs."""
+    result = []
+    for block in blocks:
+        exercises = []
+        for prescription in block["prescriptions"]:
+            exercise = prescription["exercise"]
+            exercise_id = str(exercise["id"])
+            media = catalogue[exercise_id] if catalogue is not None else exercise
+            exercises.append({
+                "id": exercise_id,
+                "title": exercise["title"],
+                "video": media.get("videoUrl"),
+                "notes": prescription.get("coachNotes"),
+                "sets": [
+                    sorted(
+                        (value["parameter"], str(value["prescribedValue"]))
+                        for value in strength_set["parameterValues"]
+                    )
+                    for strength_set in prescription["sets"]
+                ],
+            })
+        title = block.get("title")
+        if title is None and len(exercises) == 1 and block.get("blockType") == "SingleExercise":
+            title = exercises[0]["title"]
+        result.append({
+            "type": block["blockType"], "title": title,
+            "notes": block.get("coachNotes"), "exercises": exercises,
+        })
+    return result
+
+
 def _build_payload(
     athlete_id: int,
     date: str,
@@ -768,8 +802,44 @@ def _has_strength_history(workout: dict[str, Any]) -> bool:
                 or (workout.get("snapshot") or {}).get("completedSets"))
 
 
+def _new_strength_blocks_match(
+    expected: list[dict[str, Any]], actual: Any,
+    catalogue: dict[str, dict[str, Any]], first_new_block: int,
+) -> bool:
+    """Compare only rebuilt blocks by prescription; existing blocks stay exact."""
+    if (not isinstance(actual, list) or len(actual) != len(expected)
+            or actual[:first_new_block] != expected[:first_new_block]):
+        return False
+
+    authored, persisted = expected[first_new_block:], actual[first_new_block:]
+    try:
+        if _authored_strength_blocks(authored, catalogue) != _authored_strength_blocks(persisted):
+            return False
+        for before_block, after_block in zip(authored, persisted, strict=True):
+            if bool(before_block.get("isComplete")) != bool(after_block.get("isComplete")):
+                return False
+            for before_rx, after_rx in zip(before_block["prescriptions"], after_block["prescriptions"], strict=True):
+                if (bool(before_rx.get("isComplete")) != bool(after_rx.get("isComplete"))
+                        or [p["parameter"] for p in before_rx["parameters"]]
+                        != [p["parameter"] for p in after_rx["parameters"]]):
+                    return False
+                for before_set, after_set in zip(before_rx["sets"], after_rx["sets"], strict=True):
+                    if bool(before_set.get("isComplete")) != bool(after_set.get("isComplete")):
+                        return False
+                    before_values = {p["parameter"]: p.get("executedValue") for p in before_set["parameterValues"]}
+                    after_values = {p["parameter"]: p.get("executedValue") for p in after_set["parameterValues"]}
+                    if before_values != after_values:
+                        return False
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return False
+    return True
+
+
 async def _save_verified_strength_update(
     http: httpx.AsyncClient, headers: dict[str, str], workout: dict[str, Any], plan_id: int | None,
+    *,
+    authored_catalogue: dict[str, dict[str, Any]] | None = None,
+    first_new_block: int = 0,
 ) -> dict[str, Any]:
     """Save once and verify the full object, even when the response is lost."""
     workout_id = str(workout["id"])
@@ -786,6 +856,12 @@ async def _save_verified_strength_update(
         if key != "lastUpdatedAt" and (persisted is None or key not in persisted
                                       or key not in workout or persisted[key] != workout[key])
     ]
+    if persisted is not None and authored_catalogue is not None:
+        differences = [key for key in differences if key != "blocks"]
+        if not _new_strength_blocks_match(
+            workout["blocks"], persisted.get("blocks"), authored_catalogue, first_new_block,
+        ):
+            differences.append("blocks")
     if differences or persisted is None:
         return {
             **_err("READBACK_FAILED", "Native update could not be verified. Inspect before retrying."),
@@ -1035,12 +1111,17 @@ async def tp_update_strength_workout(
                         return _err("VALIDATION_ERROR", str(exc))
                     changed.append("prescription_edits")
 
+                first_new_block = 0
+                authored_catalogue = None
                 if blocks is not None:
                     catalogue = await _resolve_block_exercises(blocks, h, access)
+                    authored_catalogue = catalogue
                     _assert_native_strength_media(blocks, catalogue)
                     new_blocks = _build_strength_blocks(blocks, catalogue)
                     if mode == "append":
-                        doc["blocks"] = (doc.get("blocks") or []) + new_blocks
+                        previous_blocks = doc.get("blocks") or []
+                        first_new_block = len(previous_blocks)
+                        doc["blocks"] = previous_blocks + new_blocks
                     else:
                         doc["blocks"] = new_blocks
                     changed.append(f"blocks ({mode})")
@@ -1084,7 +1165,10 @@ async def tp_update_strength_workout(
                 if verified_update:
                     verified = ({"workout_id": wid, "readback_verified": True, "already_current": True}
                                 if doc == original else
-                                await _save_verified_strength_update(h, _headers(access), doc, plan_id))
+                                await _save_verified_strength_update(
+                                    h, _headers(access), doc, plan_id,
+                                    authored_catalogue=authored_catalogue, first_new_block=first_new_block,
+                                ))
                     return {**verified, "changed": changed, "title": doc.get("title"),
                             "strength_duration_seconds": doc.get("prescribedDurationInSeconds"),
                             "is_hidden": doc.get("isHidden"), "blocks_before": before.get("totalBlocks"),

@@ -1138,40 +1138,6 @@ def _undated_strength_template(row: dict[str, Any], library_id: int) -> bool:
     )
 
 
-def _authored_strength_blocks(
-    blocks: list[dict[str, Any]], catalogue: dict[str, dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Compare authored prescription, filtering server-generated instance IDs."""
-    result = []
-    for block in blocks:
-        exercises = []
-        for prescription in block["prescriptions"]:
-            exercise = prescription["exercise"]
-            exercise_id = str(exercise["id"])
-            media = catalogue[exercise_id] if catalogue is not None else exercise
-            exercises.append({
-                "id": exercise_id,
-                "title": exercise["title"],
-                "video": media.get("videoUrl"),
-                "notes": prescription.get("coachNotes"),
-                "sets": [
-                    sorted(
-                        (value["parameter"], str(value["prescribedValue"]))
-                        for value in strength_set["parameterValues"]
-                    )
-                    for strength_set in prescription["sets"]
-                ],
-            })
-        title = block.get("title")
-        if title is None and len(exercises) == 1 and block.get("blockType") == "SingleExercise":
-            title = exercises[0]["title"]
-        result.append({
-            "type": block["blockType"], "title": title,
-            "notes": block.get("coachNotes"), "exercises": exercises,
-        })
-    return result
-
-
 async def create_native_strength_library_item(
     client: TPClient,
     library_id: int,
@@ -1205,7 +1171,7 @@ async def create_native_strength_library_item(
             catalogue = await strength._resolve_block_exercises(blocks, http, token)
             strength._assert_native_strength_media(blocks, catalogue)
             native = strength._build_strength_blocks(blocks, catalogue)
-            expected = _authored_strength_blocks(native, catalogue)
+            expected = strength._authored_strength_blocks(native, catalogue)
         except strength.ExerciseCatalogueError as exc:
             return _error("EXERCISE_CATALOGUE_UNAVAILABLE", str(exc))
         except ExerciseMediaGateError as exc:
@@ -1246,7 +1212,7 @@ async def _create_native_strength_library_item(
                 workout.get("title") == title
                 and (workout.get("instructions") or None) == (instructions or None)
                 and workout.get("prescribedDurationInSeconds") == duration_seconds
-                and _authored_strength_blocks(workout["blocks"]) == expected
+                and strength._authored_strength_blocks(workout["blocks"]) == expected
             )
         except (KeyError, TypeError, AttributeError):
             return False
@@ -1574,7 +1540,7 @@ async def rename_native_strength_library_item(
                 )
                 strength._assert_native_strength_media(strength_blocks, catalogue)
                 blocks = strength._build_strength_blocks(strength_blocks, catalogue)
-                authored = _authored_strength_blocks(blocks, catalogue)
+                authored = strength._authored_strength_blocks(blocks, catalogue)
             except strength.ExerciseCatalogueError as exc:
                 return _error("EXERCISE_CATALOGUE_UNAVAILABLE", str(exc))
             except ExerciseMediaGateError as exc:
@@ -1626,7 +1592,7 @@ async def rename_native_strength_library_item(
         if (authored is not None and isinstance(actual_workout, dict)
                 and _undated_strength_template(target, library_id)):
             try:
-                if _authored_strength_blocks(actual_workout["blocks"]) == authored:
+                if strength._authored_strength_blocks(actual_workout["blocks"]) == authored:
                     actual_workout = {**actual_workout, "blocks": expected_workout["blocks"]}
             except (KeyError, TypeError, AttributeError):
                 pass
