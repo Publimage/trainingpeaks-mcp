@@ -511,7 +511,7 @@ def wired_create(monkeypatch):
 
     monkeypatch.setattr(library, "TPClient", lambda: classic)
     monkeypatch.setattr(organization, "_access", access)
-    monkeypatch.setattr(organization, "_resolve_block_exercises", exercises)
+    monkeypatch.setattr(organization.strength, "_resolve_block_exercises", exercises)
     monkeypatch.setattr(organization.httpx, "AsyncClient", lambda **kwargs: native)
     return native, classic
 
