@@ -1688,7 +1688,7 @@ TOOLS = [
     ),
     Tool(
         name="tp_update_library_item",
-        description="Edit a workout template.",
+        description="Edit a classic or native Strength workout template in place.",
         input_schema={
             "type": "object",
             "properties": {
@@ -1708,6 +1708,12 @@ TOOLS = [
                     ),
                 },
                 "workout_sub_type_id": {"type": "integer"},
+                "strength_duration_seconds": {"type": "integer", "minimum": 1},
+                "strength_blocks": {"type": "array", "minItems": 1, "items": {"type": "object"},
+                                    "description": "Replacement native blocks. Requires recalculated duration."},
+                "prescription_edits": {"type": "array", "minItems": 1, "items": {"type": "object"},
+                                       "description": "Edit block_id, prescription_id, set_id, parameter and value."},
+                "dry_run": {"type": "boolean", "description": "Preview a native Strength update."},
             },
             "required": ["library_id", "item_id"],
         },
@@ -1908,6 +1914,8 @@ TOOLS = [
                 "date": {"type": "string", "description": "Planned date YYYY-MM-DD."},
                 "title": {"type": "string", "description": "Workout title, e.g. 'Upper Body'."},
                 "instructions": {"type": "string", "description": "Optional session instructions."},
+                "strength_duration_seconds": {"type": "integer", "minimum": 1},
+                "is_hidden": {"type": "boolean"},
                 "blocks": {
                     "type": "array",
                     "items": {"type": "object"},
@@ -1970,7 +1978,8 @@ TOOLS = [
         name="tp_update_strength_workout",
         description=(
             "Update an existing strength workout in place: replace or append blocks, "
-            "retitle, or mark it complete. Preserves everything else, including "
+            "retitle, change planned duration, set calendar visibility, or mark it complete. "
+            "Use IDs or a date range for a visibility batch. Preserves other data, including "
             "Garmin-derived TSS and the attached FIT file — so this is the correct "
             "way to fill in a device-synced workout that arrived with no structure. "
             "Never delete-and-recreate for that: exercise detail is rebuildable, "
@@ -1980,6 +1989,17 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Strength workout ID."},
+                "strength_duration_seconds": {"type": "integer", "minimum": 1,
+                                             "description": "Recalculated planned duration in seconds."},
+                "is_hidden": {"type": "boolean", "description": "Hide or show native athlete workouts."},
+                "workout_ids": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                "items": {"type": "string"}, "description": "Native IDs for a visibility batch."},
+                "start_date": {"type": "string", "description": "Inclusive start for calendar visibility."},
+                "end_date": {"type": "string", "description": "Inclusive end for calendar visibility."},
+                "plan_id": {"type": "integer", "minimum": 1, "description": "Owned private Training Plan."},
+                "move_to_date": {"type": "string", "description": "New athlete date in YYYY-MM-DD."},
+                "move_to_week": {"type": "integer", "minimum": 1, "description": "New relative plan week."},
+                "move_to_weekday": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Monday=0."},
                 "blocks": {
                     "type": "array",
                     "items": {"type": "object"},
@@ -2024,7 +2044,11 @@ TOOLS = [
                     "description": "Report what would change without writing.",
                 },
             },
-            "required": ["workout_id"],
+            "anyOf": [
+                {"required": ["workout_id"]},
+                {"required": ["workout_ids", "is_hidden"]},
+                {"required": ["start_date", "end_date", "is_hidden"]},
+            ],
         },
     ),
     Tool(
@@ -2580,7 +2604,8 @@ async def _h_create_strength_plan_lab_probe(args):
 async def _h_create_strength(args):
     return await tp_create_strength_workout(
         date=args["date"], title=args["title"],
-        blocks=args.get("blocks") or [], instructions=args.get("instructions"))
+        blocks=args.get("blocks") or [], instructions=args.get("instructions"),
+        strength_duration_seconds=args.get("strength_duration_seconds"), is_hidden=args.get("is_hidden"))
 
 @_handler("tp_get_strength_summary")
 async def _h_get_strength_summary(args):
@@ -2598,12 +2623,16 @@ async def _h_get_strength_workout(args):
 @_handler("tp_update_strength_workout")
 async def _h_update_strength(args):
     return await tp_update_strength_workout(
-        workout_id=args["workout_id"], blocks=args.get("blocks"),
+        workout_id=args.get("workout_id"), blocks=args.get("blocks"),
         title=args.get("title"), instructions=args.get("instructions"),
         mode=args.get("mode", "replace"),
         mark_complete=bool(args.get("mark_complete", False)),
-        dry_run=bool(args.get("dry_run", False)),
-        prescription_edits=args.get("prescription_edits"))
+        dry_run=args.get("dry_run", args.get("workout_id") is None),
+        prescription_edits=args.get("prescription_edits"),
+        strength_duration_seconds=args.get("strength_duration_seconds"), is_hidden=args.get("is_hidden"),
+        workout_ids=args.get("workout_ids"), start_date=args.get("start_date"), end_date=args.get("end_date"),
+        plan_id=args.get("plan_id"), move_to_date=args.get("move_to_date"),
+        move_to_week=args.get("move_to_week"), move_to_weekday=args.get("move_to_weekday"))
 
 @_handler("tp_delete_strength_workout")
 async def _h_delete_strength(args):
@@ -3002,7 +3031,9 @@ async def _h_update_lib_item(args):
         structure=args.get("structure"),
         workout_type_id=args.get("workout_type_id"),
         workout_sub_type_id=args.get("workout_sub_type_id"),
-        distance_meters=args.get("distance_meters"),
+        distance_meters=args.get("distance_meters"), strength_duration_seconds=args.get("strength_duration_seconds"),
+        strength_blocks=args.get("strength_blocks"), prescription_edits=args.get("prescription_edits"),
+        dry_run=args.get("dry_run", False),
     )
 
 @_handler("tp_schedule_library_workout")

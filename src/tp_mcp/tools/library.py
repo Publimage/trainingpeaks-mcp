@@ -724,8 +724,12 @@ async def tp_update_library_item(
     workout_type_id: int | None = None,
     workout_sub_type_id: int | None = None,
     distance_meters: float | None = None,
+    strength_duration_seconds: int | None = None,
+    strength_blocks: list[dict[str, Any]] | None = None,
+    prescription_edits: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Edit a classic template or edit a native Strength title/instructions in place.
+    """Edit a classic or native Strength template in place.
 
     Args:
         library_id: Library ID.
@@ -789,6 +793,12 @@ async def tp_update_library_item(
             if not isinstance(get_response.data, list):
                 return {"isError": True, "error_code": "API_ERROR",
                         "message": "Unexpected classic library response."}
+            native_args: dict[str, Any] = {}
+            if strength_duration_seconds is not None or strength_blocks is not None or prescription_edits is not None:
+                native_args.update(strength_duration_seconds=strength_duration_seconds,
+                                   strength_blocks=strength_blocks, prescription_edits=prescription_edits)
+            if dry_run:
+                native_args["dry_run"] = True
             return await rename_native_strength_library_item(
                 client, lib_validated.workout_id, item_validated.workout_id, name,
                 title_only=all(value is None for value in (
@@ -796,8 +806,14 @@ async def tp_update_library_item(
                     workout_sub_type_id, distance_meters,
                 )),
                 description=description,
+                **native_args,
             )
 
+        if dry_run or any(value is not None for value in (
+            strength_duration_seconds, strength_blocks, prescription_edits,
+        )):
+            return {"isError": True, "error_code": "UNSUPPORTED_CLASSIC_UPDATE",
+                    "message": "Native strength fields and native preview require a Strength Builder template."}
         # Merge updates
         if distance_meters is not None:
             if not isinstance(distance_meters, (int, float)) or isinstance(distance_meters, bool) or not 0 <= distance_meters < float("inf"):

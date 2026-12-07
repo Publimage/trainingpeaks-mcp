@@ -385,6 +385,22 @@ def test_apply_rejects_mismatched_title_before_mutation(wired):
     assert not n.posts
 
 
+def test_native_library_duration_keeps_ids_and_complete_prescription(wired):
+    n, _, _ = wired
+    before = copy.deepcopy(n.items)
+    preview = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), strength_duration_seconds=1800, dry_run=True,
+    ))
+    assert preview["provider_writes"] == 0
+    assert n.items == before
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), strength_duration_seconds=1800,
+    ))
+    assert result["readback_verified"]
+    before[0]["workout"]["prescribedDurationInSeconds"] = 1800
+    assert n.items == before
+
+
 def test_native_instructions_only_preserves_title_and_prescription(wired):
     n, _, _ = wired
     before = copy.deepcopy(n.items)
