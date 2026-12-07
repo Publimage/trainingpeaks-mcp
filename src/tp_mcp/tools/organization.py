@@ -26,18 +26,9 @@ from datetime import datetime, timedelta
 
 import httpx
 
+import tp_mcp.tools.strength as strength
 from tp_mcp.client import TPClient
-from tp_mcp.tools.strength import (
-    STRENGTH_API_BASE,
-    ExerciseCatalogueError,
-    _access,
-    _assert_native_strength_media,
-    _build_strength_blocks,
-    _headers,
-    _recount,
-    _resolve_block_exercises,
-    _validate_blocks,
-)
+from tp_mcp.tools.strength import _access, _headers, STRENGTH_API_BASE
 from tp_mcp.tools.exercise_media_gate import (
     ExerciseMediaGateError,
     assert_exercise_description_preserved,
@@ -1072,7 +1063,7 @@ async def create_native_strength_library_item(
     dry_run: bool,
 ) -> dict[str, Any]:
     """Create an undated template through the proven native copy/save contract."""
-    invalid = _validate_blocks(blocks, allow_unresolved=True)
+    invalid = strength._validate_blocks(blocks, allow_unresolved=True)
     if invalid:
         return _error("VALIDATION_ERROR", invalid)
     user = await client._get_user_data()
@@ -1090,11 +1081,11 @@ async def create_native_strength_library_item(
     async with httpx.AsyncClient(timeout=25, follow_redirects=False) as http:
         headers = _headers(token)
         try:
-            catalogue = await _resolve_block_exercises(blocks, http, token)
-            _assert_native_strength_media(blocks, catalogue)
-            native = _build_strength_blocks(blocks, catalogue)
+            catalogue = await strength._resolve_block_exercises(blocks, http, token)
+            strength._assert_native_strength_media(blocks, catalogue)
+            native = strength._build_strength_blocks(blocks, catalogue)
             expected = _authored_strength_blocks(native, catalogue)
-        except ExerciseCatalogueError as exc:
+        except strength.ExerciseCatalogueError as exc:
             return _error("EXERCISE_CATALOGUE_UNAVAILABLE", str(exc))
         except ExerciseMediaGateError as exc:
             return _error("EXERCISE_MEDIA_NOT_READY", str(exc))
@@ -1165,7 +1156,7 @@ async def _create_native_strength_library_item(
         return _error("SOURCE_UNVERIFIED", "Seed must be an undated native Strength template.")
     if dry_run:
         return {**meta, "seed_item_id": seed_item_id, "duration_seconds": duration_seconds,
-                "total_blocks": len(blocks), "total_sets": _recount(blocks)["totalSets"],
+                "total_blocks": len(blocks), "total_sets": strength._recount(blocks)["totalSets"],
                 "provider_writes": 0, "preflight_verified": True}
 
     def inventory(rows: list[dict[str, Any]]) -> dict[int | None, dict[str, Any]]:
@@ -1202,7 +1193,7 @@ async def _create_native_strength_library_item(
     workout.update(
         title=title, instructions=instructions, blocks=blocks,
         prescribedDurationInSeconds=duration_seconds, prescribedTss=None, prescribedIntensityFactor=None,
-        snapshot={**(workout.get("snapshot") or {}), **_recount(blocks)},
+        snapshot={**(workout.get("snapshot") or {}), **strength._recount(blocks)},
     )
     try:
         saved = await http.post(
