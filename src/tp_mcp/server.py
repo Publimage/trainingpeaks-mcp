@@ -854,20 +854,22 @@ TOOLS = [
     ),
     Tool(
         name="tp_batch_add_training_plan_library_workouts",
-        description=("Guarded assembly batch of 1-25 existing MASTER templates in "
-                     "private Training Plan 684602, using week 1-24 and weekday "
-                     "0=Monday..6=Sunday. Defaults to dry_run=true; never touches athletes."),
+        description=("Insert 1-25 existing structured library items into a selected owned private Training Plan. "
+                     "Pass expected_plan_title and preview first, then execute with expected_preview_digest. "
+                     "Week and weekday are relative (0=Monday). No athlete calendar writes."),
         input_schema={
             "type": "object",
             "properties": {
-                "plan_id": {"type": "integer", "enum": [684602]},
+                "plan_id": {"type": "integer", "minimum": 1},
+                "expected_plan_title": {"type": "string", "description": "Exact title of the selected plan."},
+                "expected_preview_digest": {"type": "string", "description": "Digest returned by preview."},
                 "dry_run": {"type": "boolean", "default": True},
                 "items": {"type": "array", "minItems": 1, "maxItems": 25,
                           "items": {"type": "object",
                                     "properties": {
                                         "library_id": {"type": "string"},
                                         "item_id": {"type": "string"},
-                                        "week": {"type": "integer", "minimum": 1, "maximum": 24},
+                                        "week": {"type": "integer", "minimum": 1},
                                         "day": {"type": "integer", "minimum": 0, "maximum": 6},
                                         "expected_title": {"type": "string"},
                                     },
@@ -2685,6 +2687,8 @@ async def _h_batch_add_training_plan_library_workouts(args):
     return await tp_batch_add_training_plan_library_workouts(
         plan_id=args["plan_id"], items=args["items"],
         dry_run=args.get("dry_run", True),
+        expected_plan_title=args.get("expected_plan_title"),
+        expected_preview_digest=args.get("expected_preview_digest"),
     )
 
 @_handler("tp_add_training_plan_note")
