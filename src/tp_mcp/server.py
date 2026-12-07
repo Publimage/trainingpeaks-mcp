@@ -2311,7 +2311,6 @@ _READ_ONLY_EXTRA = {"tp_auth_status"}
 # these writes to the account selected by the authenticated session; the
 # Publishing Gate additionally restricts real-athlete mutations.
 _DESTRUCTIVE_TOOLS = {
-    "tp_revise_training_plan_library_workouts",
     "tp_batch_delete_beginner_classic_strength",
     "tp_delete_availability",
     "tp_delete_equipment",
@@ -2329,6 +2328,7 @@ _DESTRUCTIVE_TOOLS = {
     "tp_delete_workout_file",
     "tp_remove_athletes_from_group",
     "tp_rename_group",
+    "tp_revise_training_plan_library_workouts",
     "tp_set_workout_note",
     "tp_update_equipment",
     "tp_update_event",
