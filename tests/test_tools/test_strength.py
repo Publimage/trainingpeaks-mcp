@@ -3,6 +3,7 @@
 from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from tp_mcp.client.http import APIResponse
@@ -678,6 +679,72 @@ class TestPrescriptionEdits:
         assert result["dry_run"]
         http.post.assert_not_awaited()
 
+
+
+class TestNativeLifecycle:
+    _run = TestUpdateStrength._run
+
+    async def test_duration_reconciles_timeout_without_losing_device_data(self):
+        doc, _ = _completed_workout_with_prescription()
+        doc.update(isHidden=False, prescribedDurationInSeconds=1800)
+        expected = {**deepcopy(doc), "prescribedDurationInSeconds": 1920}
+        http = _mock_get_then_post(doc)
+        http.post.side_effect = httpx.ReadTimeout("response lost")
+        http.get.side_effect = [http.get.return_value, _mock_http(200, {"data": expected}).get.return_value]
+        result = await self._run(
+            http, workout_id=doc["id"], strength_duration_seconds=1920,
+        )
+        assert result["readback_verified"]
+        assert _posted(http) == expected
+        assert _posted(http)["files"] == doc["files"]
+        assert http.post.await_count == 1
+
+    async def test_duration_update_rejects_protected_drift(self):
+        doc, _ = _completed_workout_with_prescription()
+        expected = {**deepcopy(doc), "prescribedDurationInSeconds": 1920, "files": []}
+        http = _mock_get_then_post(doc)
+        http.get.side_effect = [http.get.return_value, _mock_http(200, {"data": expected}).get.return_value]
+        result = await self._run(http, workout_id=doc["id"], strength_duration_seconds=1920)
+        assert result["error_code"] == "READBACK_FAILED"
+        assert result["changed_fields"] == ["files"]
+
+    async def test_week_visibility_preflights_every_detail_and_writes_only_the_changed_native_item(self):
+        first = {"workoutType": "StructuredStrength", "id": "24373159", "calendarId": TEST_ATHLETE_ID,
+                 "isHidden": False, "prescribedDate": "2026-08-03"}
+        second = {**first, "id": "24373160", "isHidden": True, "prescribedDate": "2026-08-09"}
+        other = {**first, "id": "24373161", "workoutType": "StructuredBike"}
+        http = _mock_get_then_post(first)
+        http.get.side_effect = [
+            _mock_http(200, [first, other, second]).get.return_value,
+            _mock_http(200, {"data": first}).get.return_value,
+            _mock_http(200, {"data": second}).get.return_value,
+            _mock_http(200, {"data": first}).get.return_value,
+            _mock_http(200, {"data": {**first, "isHidden": True}}).get.return_value,
+        ]
+        result = await self._run(http, start_date="2026-08-03", end_date="2026-08-09", is_hidden=True)
+        assert result["readback_verified"]
+        assert result["matching"] == 2
+        assert _posted(http) == {**first, "isHidden": True}
+        assert http.post.await_count == 1
+
+    async def test_batch_wrong_calendar_never_partially_writes(self):
+        doc = {"workoutType": "StructuredStrength", "id": "24373159", "calendarId": TEST_ATHLETE_ID,
+               "isHidden": False, "prescribedDate": "2026-08-03"}
+        other = {**doc, "id": "24373160", "calendarId": 999}
+        http = _mock_get_then_post(doc)
+        http.get.side_effect = [http.get.return_value, _mock_http(200, {"data": other}).get.return_value]
+        result = await self._run(http, workout_ids=[doc["id"], other["id"]], is_hidden=True)
+        assert result["error_code"] == "PROTECTED_RESOURCE"
+        http.post.assert_not_awaited()
+
+    async def test_planned_prescription_requires_duration(self):
+        history, edit = _completed_workout_with_prescription()
+        doc = {key: value for key, value in history.items()
+               if key not in {"completionSource", "completedDateTime", "executedDurationInSeconds", "files"}}
+        http = _mock_get_then_post(doc)
+        result = await self._run(http, workout_id=doc["id"], prescription_edits=[edit])
+        assert result["error_code"] == "DURATION_REQUIRED"
+        http.post.assert_not_awaited()
 
 async def test_plan_lab_probe_checks_native_slot_before_writing():
     sample = _build_payload(6678164, "2027-08-04", "Sample", [

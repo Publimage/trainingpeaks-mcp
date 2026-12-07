@@ -50,12 +50,15 @@ Choosing a default unit (e.g. kg) is the caller's concern, not the connector's.
 """
 
 import asyncio
+import copy
 import json
 import logging
 import math
 import re
 import unicodedata
 import uuid
+from datetime import date as calendar_date
+from datetime import timedelta
 from functools import lru_cache
 from typing import Any
 
@@ -539,6 +542,8 @@ async def tp_create_strength_workout(
     title: str,
     blocks: list[dict[str, Any]],
     instructions: str | None = None,
+    strength_duration_seconds: int | None = None,
+    is_hidden: bool | None = None,
 ) -> dict[str, Any]:
     """Create a structured strength (gym) workout on the athlete's calendar.
 
@@ -560,8 +565,12 @@ async def tp_create_strength_workout(
     Returns:
         Dict with the created `workout_id`, date, title, and block/set counts.
     """
-    if not str(date).strip():
+    if not _valid_calendar_date(date):
         return _err("VALIDATION_ERROR", "date is required (YYYY-MM-DD).")
+    if strength_duration_seconds is not None and not _positive_duration(strength_duration_seconds):
+        return _err("VALIDATION_ERROR", "strength_duration_seconds must be a positive integer.")
+    if is_hidden is not None and type(is_hidden) is not bool:
+        return _err("VALIDATION_ERROR", "is_hidden must be a boolean.")
     if not str(title).strip():
         return _err("VALIDATION_ERROR", "title is required.")
     if not isinstance(blocks, list):
@@ -579,6 +588,10 @@ async def tp_create_strength_workout(
                 catalogue = await _resolve_block_exercises(blocks, h, access)
                 _assert_native_strength_media(blocks, catalogue)
                 payload = _build_payload(athlete_id, date.strip(), title.strip(), blocks, instructions, catalogue)
+                if strength_duration_seconds is not None:
+                    payload["prescribedDurationInSeconds"] = strength_duration_seconds
+                if is_hidden is not None:
+                    payload["isHidden"] = is_hidden
                 r = await h.post(
                     f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/save",
                     headers=_headers(access),
@@ -711,8 +724,168 @@ def _apply_prescription_edits(
         target["prescribedValue"] = value
 
 
+_NATIVE_ACTIVITY = f"{STRENGTH_API_BASE}/rx/activity/v1"
+_NATIVE_EDIT_LOCK = asyncio.Lock()
+
+
+def _positive_duration(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _valid_calendar_date(value: str) -> bool:
+    try:
+        return calendar_date.fromisoformat(value).isoformat() == value
+    except (TypeError, ValueError):
+        return False
+
+
+async def _native_workout_detail(
+    http: httpx.AsyncClient, headers: dict[str, str], workout_id: str,
+) -> dict[str, Any] | None:
+    try:
+        response = await http.get(f"{_NATIVE_ACTIVITY}/workouts/{workout_id}", headers=headers)
+        data = response.json().get("data") if response.status_code == 200 else None
+    except (httpx.RequestError, ValueError, AttributeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _native_workout_in_scope(
+    workout: dict[str, Any], workout_id: str, calendar_id: int, plan_id: int | None,
+) -> bool:
+    return (
+        str(workout.get("id")) == workout_id
+        and str(workout.get("calendarId")) == str(calendar_id)
+        and workout.get("workoutType") == "StructuredStrength"
+        and all(value is None or str(value) == str(plan_id)
+                for value in (workout.get("planId"), workout.get("trainingPlanId")))
+    )
+
+
+def _has_strength_history(workout: dict[str, Any]) -> bool:
+    return bool(workout.get("completionSource") or workout.get("completedDateTime")
+                or workout.get("executedDurationInSeconds") or workout.get("files")
+                or (workout.get("snapshot") or {}).get("completedSets"))
+
+
+async def _save_verified_strength_update(
+    http: httpx.AsyncClient, headers: dict[str, str], workout: dict[str, Any], plan_id: int | None,
+) -> dict[str, Any]:
+    """Save once and verify the full object, even when the response is lost."""
+    workout_id = str(workout["id"])
+    path = "/workouts/save" if plan_id is None else f"/plans/{plan_id}/workouts/save"
+    try:
+        response = await http.post(_NATIVE_ACTIVITY + path, headers=headers, json=workout)
+    except httpx.RequestError:
+        response = None
+    if response is not None and response.status_code in (401, 403):
+        return {**_map_status(response.status_code, ""), "workout_id": workout_id}
+    persisted = await _native_workout_detail(http, headers, workout_id)
+    differences = [
+        key for key in sorted(workout.keys() | (persisted or {}).keys())
+        if key != "lastUpdatedAt" and (persisted is None or key not in persisted
+                                      or key not in workout or persisted[key] != workout[key])
+    ]
+    if differences or persisted is None:
+        return {
+            **_err("READBACK_FAILED", "Native update could not be verified. Inspect before retrying."),
+            "workout_id": workout_id, "changed_fields": differences,
+            "provider_status": response.status_code if response is not None else None,
+        }
+    return {"workout_id": workout_id, "readback_verified": True}
+
+
+async def _private_strength_plan(client: TPClient, plan_id: int) -> dict[str, Any] | None:
+    owner = await client._get_user_data()
+    response = await client.get(f"/plans/v1/plans/{plan_id}")
+    plan = response.data if not response.is_error else None
+    if not isinstance(owner, dict) or type(owner.get("personId")) is not int or not isinstance(plan, dict):
+        return None
+    calendar_id = plan.get("planPersonId")
+    if (plan.get("planId") != plan_id or plan.get("ownerPersonId") != owner["personId"]
+            or plan.get("isPublic") is not False or plan.get("price") not in (0, None)
+            or type(calendar_id) is not int or calendar_id <= 0):
+        return None
+    return plan
+
+
+
+def _relative_strength_date(plan: dict[str, Any], week: int, weekday: int) -> str | None:
+    try:
+        anchor = calendar_date.fromisoformat(str(plan.get("startDate"))[:10])
+        return (anchor - timedelta(days=anchor.weekday()) + timedelta(weeks=week - 1, days=weekday)).isoformat()
+    except (ValueError, OverflowError):
+        return None
+
+
+async def _set_strength_visibility(
+    http: httpx.AsyncClient, headers: dict[str, str], calendar_id: int, is_hidden: bool,
+    workout_ids: list[str] | None, start_date: str | None, end_date: str | None, dry_run: bool,
+) -> dict[str, Any]:
+    if workout_ids is None:
+        if start_date is None or end_date is None or not (
+            _valid_calendar_date(start_date) and _valid_calendar_date(end_date) and start_date <= end_date
+        ):
+            return _err("VALIDATION_ERROR", "Supply workout_ids or a valid inclusive date range.")
+        url = f"{_NATIVE_ACTIVITY}/workouts/calendar/{calendar_id}/{start_date}/{end_date}"
+        try:
+            response = await http.get(url, headers=headers)
+            raw = response.json() if response.status_code == 200 else None
+            rows = raw.get("data") if isinstance(raw, dict) else raw
+        except (httpx.RequestError, ValueError):
+            rows = None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return _err("PREFLIGHT_UNAVAILABLE", "Could not verify the native calendar inventory.")
+        workout_ids = [
+            str(row.get("id")) for row in rows if row.get("workoutType") == "StructuredStrength"
+            and start_date <= str(row.get("prescribedDate") or "")[:10] <= end_date
+        ]
+    elif start_date is not None or end_date is not None or not workout_ids:
+        return _err("VALIDATION_ERROR", "Supply either workout_ids or an inclusive date range.")
+    if any(not isinstance(wid, str) or not wid.isascii() or not wid.isdigit() or int(wid) <= 0
+           for wid in workout_ids) or len(set(workout_ids)) != len(workout_ids):
+        return _err("VALIDATION_ERROR", "Workout IDs must be unique positive IDs.")
+    pending = []
+    results = []
+    for wid in workout_ids:
+        doc = await _native_workout_detail(http, headers, wid)
+        if doc is None or not _native_workout_in_scope(doc, wid, calendar_id, None):
+            return {**_err("PROTECTED_RESOURCE", "Native workout is outside the selected calendar."),
+                    "workout_id": wid, "provider_writes": 0}
+        if type(doc.get("isHidden")) is not bool:
+            return {**_err("VISIBILITY_UNAVAILABLE", "The provider did not return a visibility value."),
+                    "workout_id": wid, "provider_writes": 0}
+        if start_date is not None and end_date is not None and not (
+            start_date <= str(doc.get("prescribedDate") or "")[:10] <= end_date
+        ):
+            return {**_err("PROVIDER_DRIFT", "A native workout moved outside the selected range."),
+                    "workout_id": wid, "provider_writes": 0}
+        if is_hidden and not doc["isHidden"] and _has_strength_history(doc):
+            return {**_err("PROTECTED_RESOURCE", "An executed native workout cannot be hidden."),
+                    "workout_id": wid, "provider_writes": 0}
+        if doc["isHidden"] is is_hidden:
+            results.append({"workout_id": wid, "already_current": True})
+        else:
+            pending.append(doc)
+    result = {"calendar_id": calendar_id, "is_hidden": is_hidden, "dry_run": dry_run,
+              "matching": len(workout_ids), "to_change": [str(doc["id"]) for doc in pending]}
+    if dry_run:
+        return {**result, "provider_writes": 0, "workouts": results}
+    for doc in pending:
+        wid = str(doc["id"])
+        current = await _native_workout_detail(http, headers, wid)
+        if current != doc:
+            return {**result, **_err("PROVIDER_DRIFT", "Workout changed after preflight."),
+                    "workout_id": wid, "workouts": results}
+        saved = await _save_verified_strength_update(http, headers, {**doc, "isHidden": is_hidden}, None)
+        if saved.get("isError"):
+            return {**result, **saved, "workouts": results}
+        results.append(saved)
+    return {**result, "workouts": results, "readback_verified": True}
+
+
 async def tp_update_strength_workout(
-    workout_id: str,
+    workout_id: str | None = None,
     blocks: list[dict[str, Any]] | None = None,
     title: str | None = None,
     instructions: str | None = None,
@@ -720,6 +893,15 @@ async def tp_update_strength_workout(
     mark_complete: bool = False,
     dry_run: bool = False,
     prescription_edits: list[dict[str, Any]] | None = None,
+    strength_duration_seconds: int | None = None,
+    is_hidden: bool | None = None,
+    workout_ids: list[str] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    plan_id: int | None = None,
+    move_to_date: str | None = None,
+    move_to_week: int | None = None,
+    move_to_weekday: int | None = None,
 ) -> dict[str, Any]:
     """Update an existing strength workout in place (blocks, title, instructions).
 
@@ -752,9 +934,37 @@ async def tp_update_strength_workout(
         Dict with the workout_id, before/after block and set counts, the fields
         changed, and (for dry runs) `dry_run: True` with nothing written.
     """
-    wid = str(workout_id).strip()
-    if not wid:
-        return _err("VALIDATION_ERROR", "workout_id is required.")
+    batch = workout_ids is not None or start_date is not None or end_date is not None
+    wid = str(workout_id or "").strip()
+    if is_hidden is not None and type(is_hidden) is not bool:
+        return _err("VALIDATION_ERROR", "is_hidden must be a boolean.")
+    if strength_duration_seconds is not None and not _positive_duration(strength_duration_seconds):
+        return _err("VALIDATION_ERROR", "strength_duration_seconds must be a positive integer.")
+    if plan_id is not None and (type(plan_id) is not int or plan_id <= 0):
+        return _err("VALIDATION_ERROR", "plan_id must be a positive integer.")
+    plan_move = move_to_week is not None or move_to_weekday is not None
+    if plan_move and (plan_id is None or move_to_date is not None or type(move_to_week) is not int
+                      or move_to_week < 1 or type(move_to_weekday) is not int or not 0 <= move_to_weekday <= 6):
+        return _err("VALIDATION_ERROR", "For plan moves, supply plan_id, move_to_week and move_to_weekday (Monday=0).")
+    if move_to_date is not None and (plan_id is not None or not _valid_calendar_date(move_to_date)):
+        return _err("VALIDATION_ERROR", "For calendar moves, supply move_to_date in YYYY-MM-DD format.")
+    if batch:
+        if (wid or plan_id is not None or is_hidden is None or blocks is not None
+                or title is not None or instructions is not None or mark_complete
+                or prescription_edits is not None or strength_duration_seconds is not None or move_to_date is not None):
+            return _err("VALIDATION_ERROR", "Batch selectors support calendar visibility only.")
+        async with TPClient() as client:
+            athlete_id, access, err = await _access(client)
+            if err:
+                return err
+            async with _NATIVE_EDIT_LOCK, httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as http:
+                return await _set_strength_visibility(
+                    http, _headers(access), athlete_id, is_hidden, workout_ids, start_date, end_date, dry_run,
+                )
+    if not wid or not wid.isascii() or not wid.isdigit() or int(wid) <= 0:
+        return _err("VALIDATION_ERROR", "workout_id must be a positive ID.")
+    if plan_id is not None and (is_hidden is not None or mark_complete):
+        return _err("VALIDATION_ERROR", "Plan edits support prescription fields, not athlete visibility or completion.")
     if mode not in ("replace", "append"):
         return _err("VALIDATION_ERROR", f"mode must be 'replace' or 'append', got {mode!r}.")
     if blocks is not None:
@@ -765,18 +975,30 @@ async def tp_update_strength_workout(
             return _err("VALIDATION_ERROR", invalid)
     if prescription_edits is not None and (blocks is not None or mark_complete):
         return _err("VALIDATION_ERROR", "Prescription edits cannot be combined with blocks or mark_complete.")
-    if blocks is None and title is None and instructions is None and not mark_complete and prescription_edits is None:
-        return _err(
-            "VALIDATION_ERROR",
-            "Nothing to update: provide blocks, title, instructions, mark_complete or prescription_edits.",
-        )
+    if all(value is None for value in (
+        blocks, title, instructions, prescription_edits, strength_duration_seconds, is_hidden,
+        move_to_date, move_to_week,
+    )) and not mark_complete:
+        return _err("VALIDATION_ERROR", "Nothing to update.")
+    verified_update = any(value is not None for value in (
+        prescription_edits, strength_duration_seconds, is_hidden, plan_id, move_to_date,
+    ))
 
     async with TPClient() as client:
         athlete_id, access, err = await _access(client)
         if err:
             return err
+        if plan_id is not None:
+            plan = await _private_strength_plan(client, plan_id)
+            if plan is None:
+                return _err("PROTECTED_RESOURCE", "Could not verify ownership of a private Training Plan.")
+            athlete_id = plan["planPersonId"]
+            if move_to_week is not None and move_to_weekday is not None:
+                move_to_date = _relative_strength_date(plan, move_to_week, move_to_weekday)
+                if move_to_date is None:
+                    return _err("PLAN_ANCHOR_UNAVAILABLE", "Could not resolve the relative plan date.")
         try:
-            async with httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as h:
+            async with _NATIVE_EDIT_LOCK, httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as h:
                 r = await h.get(
                     f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}",
                     headers=_headers(access),
@@ -787,18 +1009,26 @@ async def tp_update_strength_workout(
                 if not doc:
                     return _err("NOT_FOUND", "Strength workout not found.")
 
+                if verified_update and not _native_workout_in_scope(doc, wid, athlete_id, plan_id):
+                    return _err("PROTECTED_RESOURCE", "Workout is outside the selected calendar or plan.")
                 before = dict(doc.get("snapshot") or {})
+                original = copy.deepcopy(doc)
                 changed: list[str] = []
+                historical = _has_strength_history(doc)
+                if move_to_date is not None:
+                    current_date = str(doc.get("prescribedDate") or "")
+                    if historical or not _valid_calendar_date(current_date[:10]):
+                        return _err("PROTECTED_RESOURCE", "Only planned native sessions can be moved.")
+                    doc["prescribedDate"] = move_to_date + current_date[10:]
+                    start = doc.get("prescribedStartTime")
+                    if isinstance(start, str) and start.startswith(current_date[:10] + "T"):
+                        doc["prescribedStartTime"] = move_to_date + start[10:]
+                    changed.append("prescribedDate")
+                if ((blocks is not None or prescription_edits is not None) and not historical
+                        and strength_duration_seconds is None):
+                    return _err("DURATION_REQUIRED", "Supply the recalculated strength_duration_seconds.")
 
                 if prescription_edits is not None:
-                    if (
-                        str(doc.get("id")) != wid
-                        or str(doc.get("calendarId")) != str(athlete_id)
-                        or doc.get("workoutType") != "StructuredStrength"
-                        or doc.get("planId")
-                        or doc.get("trainingPlanId")
-                    ):
-                        return _err("PROTECTED_RESOURCE", "Workout is outside the selected calendar.")
                     try:
                         _apply_prescription_edits(doc, prescription_edits)
                     except ValueError as exc:
@@ -808,18 +1038,7 @@ async def tp_update_strength_workout(
                 if blocks is not None:
                     catalogue = await _resolve_block_exercises(blocks, h, access)
                     _assert_native_strength_media(blocks, catalogue)
-                    new_blocks = [
-                        {
-                            "id": _u(),
-                            "blockType": b.get("type", "SingleExercise"),
-                            "title": b.get("title"),
-                            "coachNotes": b.get("notes"),
-                            "prescriptions": [
-                                _build_prescription(ex, catalogue) for ex in b["exercises"]
-                            ],
-                        }
-                        for b in blocks
-                    ]
+                    new_blocks = _build_strength_blocks(blocks, catalogue)
                     if mode == "append":
                         doc["blocks"] = (doc.get("blocks") or []) + new_blocks
                     else:
@@ -836,8 +1055,19 @@ async def tp_update_strength_workout(
                     _mark_complete(doc.get("blocks") or [])
                     changed.append("mark_complete")
 
-                if prescription_edits is None:
-                    doc["snapshot"] = _recount(doc.get("blocks") or [])
+                if strength_duration_seconds is not None:
+                    doc["prescribedDurationInSeconds"] = strength_duration_seconds
+                    changed.append("prescribedDurationInSeconds")
+                if is_hidden is not None:
+                    if type(doc.get("isHidden")) is not bool:
+                        return _err("VISIBILITY_UNAVAILABLE", "The provider did not return a visibility value.")
+                    if historical and is_hidden and not doc["isHidden"]:
+                        return _err("PROTECTED_RESOURCE", "An executed native workout cannot be hidden.")
+                    doc["isHidden"] = is_hidden
+                    changed.append("isHidden")
+                if blocks is not None or mark_complete:
+                    doc["snapshot"] = {**before, **_recount(doc.get("blocks") or [])}
+                snapshot = doc.get("snapshot") or {}
 
                 if dry_run:
                     return {
@@ -845,33 +1075,28 @@ async def tp_update_strength_workout(
                         "dry_run": True,
                         "changed": changed,
                         "sets_before": before.get("totalSets"),
-                        "sets_after": doc["snapshot"]["totalSets"],
+                        "sets_after": snapshot.get("totalSets"),
                         "blocks_before": before.get("totalBlocks"),
-                        "blocks_after": doc["snapshot"]["totalBlocks"],
+                        "blocks_after": snapshot.get("totalBlocks"),
+                        "strength_duration_seconds": doc.get("prescribedDurationInSeconds"),
+                        "is_hidden": doc.get("isHidden"),
                     }
+                if verified_update:
+                    verified = ({"workout_id": wid, "readback_verified": True, "already_current": True}
+                                if doc == original else
+                                await _save_verified_strength_update(h, _headers(access), doc, plan_id))
+                    return {**verified, "changed": changed, "title": doc.get("title"),
+                            "strength_duration_seconds": doc.get("prescribedDurationInSeconds"),
+                            "is_hidden": doc.get("isHidden"), "blocks_before": before.get("totalBlocks"),
+                            "blocks_after": snapshot.get("totalBlocks"), "sets_before": before.get("totalSets"),
+                            "sets_after": snapshot.get("totalSets"), "completed_sets": snapshot.get("completedSets")}
+
 
                 r = await h.post(
                     f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/save",
                     headers=_headers(access),
                     json=doc,
                 )
-                if prescription_edits is not None and r.status_code == 200:
-                    try:
-                        readback = await h.get(
-                            f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}",
-                            headers=_headers(access),
-                        )
-                        persisted = readback.json().get("data") if readback.status_code == 200 else None
-                    except (httpx.RequestError, ValueError, AttributeError):
-                        persisted = None
-                    if not isinstance(persisted, dict) or any(
-                        persisted.get(key) != value for key, value in doc.items()
-                        if key != "lastUpdatedAt"
-                    ):
-                        return _err(
-                            "READBACK_FAILED",
-                            "The saved prescription or workout history could not be verified. Check before retrying.",
-                        )
         except ExerciseCatalogueError as exc:
             return _err("EXERCISE_CATALOGUE_UNAVAILABLE", str(exc))
         except ExerciseMediaGateError as exc:
@@ -891,8 +1116,8 @@ async def tp_update_strength_workout(
                 pass
             return _map_status(r.status_code, r.text)
 
-        data = persisted if prescription_edits is not None else (r.json().get("data") or {})
-        snap = data.get("snapshot") or doc["snapshot"]
+        data = r.json().get("data") or {}
+        snap = data.get("snapshot") or snapshot
         returned = str(data.get("id")) if data.get("id") is not None else wid
         result = {
             "workout_id": returned,
@@ -906,8 +1131,6 @@ async def tp_update_strength_workout(
         }
         # The upsert must edit in place; a different id means a duplicate was
         # created and the caller needs to know immediately.
-        if prescription_edits is not None:
-            result["readback_verified"] = True
         if returned != wid:
             result["warning"] = (
                 f"Server returned id {returned}, expected {wid} — a duplicate may "
@@ -1030,6 +1253,8 @@ def _fmt_workout_detail(d: dict[str, Any]) -> dict[str, Any]:
         "workout_type": d.get("workoutType"),
         "instructions": d.get("instructions"),
         "prescribed_duration_min": _min(d.get("prescribedDurationInSeconds")),
+        "strength_duration_seconds": d.get("prescribedDurationInSeconds"),
+        "is_hidden": d.get("isHidden"),
         "executed_duration_min": _min(d.get("executedDurationInSeconds")),
         "compliance_state": d.get("complianceState"),
         "compliance_percent": d.get("compliancePercent"),
@@ -1092,6 +1317,8 @@ async def tp_get_strength_workouts(start_date: str, end_date: str) -> dict[str, 
                 "title": w.get("title"),
                 "workout_type": w.get("workoutType"),
                 "prescribed_duration_min": _min(w.get("prescribedDurationInSeconds")),
+                "strength_duration_seconds": w.get("prescribedDurationInSeconds"),
+                "is_hidden": w.get("isHidden"),
                 "compliance_state": w.get("complianceState"),
                 "compliance_percent": w.get("compliancePercent"),
                 "total_sets": w.get("totalSets"),

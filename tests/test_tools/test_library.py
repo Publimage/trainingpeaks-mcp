@@ -1,5 +1,6 @@
 """Tests for workout library tools."""
 
+from copy import deepcopy
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -607,7 +608,7 @@ async def test_native_strength_library_lists_native_copy_ids():
     factory.return_value.__aenter__.return_value.get.assert_not_called()
 
 
-async def test_schedule_native_strength_plan_copies_and_reads_back_prescription():
+async def test_schedule_native_strength_plan_copies_and_reads_back_prescription(tmp_path):
     from unittest.mock import Mock
 
     from tp_mcp.tools.organization import schedule_native_strength_template
@@ -615,7 +616,9 @@ async def test_schedule_native_strength_plan_copies_and_reads_back_prescription(
     workout = {"workoutType": "StructuredStrength", "title": "LAB Strength",
                "blocks": [{"prescriptions": [{"exercise": {"id": "701909"}}]}]}
     client = AsyncMock()
-    client.get.return_value = APIResponse(success=True, data={"planId": 22, "planPersonId": 77, "startDate": "2027-08-02"})
+    client.get.return_value = APIResponse(
+        success=True, data={"planId": 22, "planPersonId": 77, "startDate": "2027-08-02"},
+    )
     http = AsyncMock()
     saved = dict(workout, id="91", calendarId=77, prescribedDate="2027-08-05")
     http.get.side_effect = [
@@ -624,12 +627,81 @@ async def test_schedule_native_strength_plan_copies_and_reads_back_prescription(
         Mock(status_code=200, json=lambda: {"data": saved}),
     ]
     http.post.return_value = Mock(is_success=True, json=lambda: {"data": {"id": "91"}})
-    with patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)):
+    with (
+        patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)),
+        patch("tp_mcp.tools.organization._copy_receipt_dir", return_value=tmp_path),
+    ):
         result = await schedule_native_strength_template(client, 11, 42, None, "", False, 22, 1, 3)
     assert result["verified"] is True
     assert result["week"] == 1 and result["weekday"] == 3 and "date" not in result
     assert http.post.await_args.args[0].endswith("/plans/22/workouts/applyFromLibraryItem")
     assert http.post.await_args.kwargs["json"]["calendarId"] == 77
+
+
+def _http_native(data):
+    from unittest.mock import Mock
+
+    return Mock(status_code=200, is_success=True, json=lambda: {"data": data})
+
+
+async def test_schedule_native_strength_timeout_reconciles_then_does_not_duplicate(tmp_path):
+    import httpx
+
+    from tp_mcp.tools.organization import schedule_native_strength_template
+    source = {
+        "workoutType": "StructuredStrength", "title": "LAB Strength", "prescribedDurationInSeconds": 300,
+        "blocks": [{"id": "source", "prescriptions": [
+            {"id": "source-prescription", "exercise": {"id": "144", "title": "Goblet Squat", "videoUrl": "video"},
+             "sets": [{"parameterValues": [{"parameter": "Reps", "prescribedValue": "6"}]}]},
+        ]}],
+    }
+    target = deepcopy(source)
+    target.update(id="91", calendarId=77, prescribedDate="2027-08-05")
+    target["blocks"][0].update(id="target", complianceState="NoCompletion")
+    source_rows = [{"id": 42, "workout": source}]
+    client = AsyncMock()
+    http = AsyncMock()
+    http.get.side_effect = [
+        _http_native(source_rows), _http_native([]), _http_native([target]), _http_native(target),
+        _http_native(source_rows), _http_native([target]), _http_native(target),
+    ]
+    http.post.side_effect = httpx.ReadTimeout("provider response lost")
+    with (
+        patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)),
+        patch("tp_mcp.tools.organization._copy_receipt_dir", return_value=tmp_path),
+    ):
+        first = await schedule_native_strength_template(client, 11, 42, 77, "2027-08-05", False)
+        replay = await schedule_native_strength_template(client, 11, 42, 77, "2027-08-05", False)
+    assert first["verified"] and first["created"]
+    assert replay["verified"] and not replay["created"]
+    assert replay["workout_id"] == first["workout_id"] == "91"
+    assert http.post.await_count == 1
+
+
+async def test_native_copy_with_changed_video_stays_fenced(tmp_path):
+    from tp_mcp.tools.organization import schedule_native_strength_template
+    source = {"workoutType": "StructuredStrength", "title": "LAB Strength",
+              "blocks": [{"prescriptions": [{"exercise": {"id": "144", "videoUrl": "old"}}]}]}
+    target = {"workoutType": "StructuredStrength", "title": source["title"], "id": "91",
+              "calendarId": 77, "prescribedDate": "2027-08-05",
+              "blocks": [{"prescriptions": [{"exercise": {"id": "144", "videoUrl": "wrong"}}]}]}
+    source_rows = [{"id": 42, "workout": source}]
+    client, http = AsyncMock(), AsyncMock()
+    http.post.return_value = _http_native({"id": "91"})
+    http.get.side_effect = [
+        _http_native(source_rows), _http_native([]), _http_native(target),
+        _http_native(source_rows), _http_native([]),
+    ]
+    with (
+        patch("tp_mcp.tools.organization._native_session", return_value=(http, {}, None)),
+        patch("tp_mcp.tools.organization._copy_receipt_dir", return_value=tmp_path),
+    ):
+        first = await schedule_native_strength_template(client, 11, 42, 77, "2027-08-05", False)
+        replay = await schedule_native_strength_template(client, 11, 42, 77, "2027-08-05", False)
+    assert first["error_code"] == "READBACK_FAILED"
+    assert first["changed_fields"] == ["blocks"]
+    assert replay["error_code"] == "TRANSFER_RECONCILIATION_REQUIRED"
+    assert http.post.await_count == 1
 
 
 async def test_copy_native_to_library_checks_source_and_preserves_exercise():

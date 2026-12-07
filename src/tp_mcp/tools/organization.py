@@ -20,14 +20,17 @@ from typing import Any
 import asyncio
 import copy
 import hashlib
+import json
 import re
 from datetime import date as calendar_date
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import httpx
 
 import tp_mcp.tools.strength as strength
 from tp_mcp.client import TPClient
+from tp_mcp.tools.plan_transfer_core import TransferError, _locked, _persist, _read_journal
 from tp_mcp.tools.strength import _access, _headers, STRENGTH_API_BASE
 from tp_mcp.tools.exercise_media_gate import (
     ExerciseMediaGateError,
@@ -823,16 +826,64 @@ async def _read_native_items_http(
 
 
 def _prescribed_blocks(value: Any) -> Any:
-    """Ignore instance identifiers and execution fields, retaining exercise identities."""
+    """Compare native prescriptions without generated instance and display fields."""
     if isinstance(value, list):
         return [_prescribed_blocks(row) for row in value]
     if not isinstance(value, dict):
         return value
     return {
-        key: item if key == "exercise" else _prescribed_blocks(item)
+        key: {k: v for k, v in item.items() if k != "canEdit"}
+        if key == "exercise" and isinstance(item, dict) else _prescribed_blocks(item)
         for key, item in value.items()
-        if key not in {"id", "executedValue", "isComplete", "compliancePercent", "setOrigin"}
+        if key not in {
+            "id", "executedValue", "isComplete", "compliancePercent", "complianceState",
+            "setOrigin", "setSummaryTemplate",
+        } and not (key in {"coachNotes", "range"} and item is None)
     }
+
+
+def _copy_receipt_dir() -> Path:
+    return Path.home() / ".local" / "share" / "tp-mcp" / "native-library-transfers"
+
+
+async def _native_slot_inventory(
+    http: httpx.AsyncClient, headers: dict[str, str], list_url: str, date: str,
+) -> list[dict[str, Any]] | None:
+    try:
+        response = await http.get(list_url, headers=headers)
+        raw = response.json() if response.status_code == 200 else None
+        rows = raw.get("data") if isinstance(raw, dict) else raw
+    except (httpx.RequestError, ValueError):
+        return None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    if any(not str(row.get("id") or "").isdigit() or not row.get("prescribedDate") for row in rows):
+        return None
+    slot = [row for row in rows if str(row["prescribedDate"])[:10] == date]
+    return slot if len({str(row["id"]) for row in slot}) == len(slot) else None
+
+
+def _native_copy_differences(
+    source: dict[str, Any], target: dict[str, Any], calendar_id: int, date: str, workout_id: str,
+) -> list[str]:
+    expected = {
+        "id": workout_id, "calendarId": str(calendar_id), "prescribedDate": date,
+        "workoutType": "StructuredStrength", "title": source.get("title"),
+        "instructions": source.get("instructions") or None,
+        "prescribedDurationInSeconds": source.get("prescribedDurationInSeconds"),
+        "prescribedTss": source.get("prescribedTss"),
+        "prescribedIntensityFactor": source.get("prescribedIntensityFactor"),
+    }
+    actual = {key: target.get(key) for key in expected}
+    actual.update(id=str(actual["id"]), calendarId=str(actual["calendarId"]),
+                  prescribedDate=str(actual["prescribedDate"])[:10], instructions=actual["instructions"] or None)
+    differences = [key for key, value in expected.items() if actual[key] != value]
+    if _prescribed_blocks(target.get("blocks")) != _prescribed_blocks(source.get("blocks")):
+        differences.append("blocks")
+    for key in ("files", "attachments", "completedDateTime", "executedDurationInSeconds"):
+        if target.get(key):
+            differences.append(key)
+    return differences
 
 
 async def schedule_native_strength_template(
@@ -844,7 +895,7 @@ async def schedule_native_strength_template(
     http, headers, err = await _native_session(client)
     if err or http is None or headers is None:
         return err or _error("AUTH_INVALID", "Native library session unavailable.")
-    root = STRENGTH_API_BASE + "/rx/activity/v1"
+    root = strength._NATIVE_ACTIVITY
     destination_id = athlete_id
     list_url = f"{root}/workouts/calendar/{athlete_id}/{date}/{date}"
     write_url = f"{root}/libraryContent/workoutLibrary/applyToCalendar"
@@ -852,7 +903,7 @@ async def schedule_native_strength_template(
         plan = await client.get(f"/plans/v1/plans/{plan_id}")
         metadata = plan.data if not plan.is_error and isinstance(plan.data, dict) else {}
         destination_id = metadata.get("planPersonId")
-        if str(metadata.get("planId")) != str(plan_id) or not str(destination_id).isdigit():
+        if str(metadata.get("planId")) != str(plan_id) or type(destination_id) is not int or destination_id <= 0:
             await http.aclose()
             return _error("PLAN_UNAVAILABLE", "Could not verify the Training Plan identity.")
         try:
@@ -867,6 +918,9 @@ async def schedule_native_strength_template(
         end = slot + timedelta(days=1)
         list_url = f"{root}/plans/{plan_id}/workouts/{date}/{end}"
         write_url = f"{root}/plans/{plan_id}/workouts/applyFromLibraryItem"
+    if destination_id is None:
+        await http.aclose()
+        return _error("VALIDATION_ERROR", "Select an athlete calendar or a Training Plan.")
     async with http:
         rows, err = await _read_native_items_http(http, headers, library_id)
         if err:
@@ -883,45 +937,107 @@ async def schedule_native_strength_template(
             return _error("TEMPLATE_TITLE_MISMATCH",
                           "Synchronize the library and embedded workout titles before applying this template.",
                           library_id=library_id, item_id=item_id, title=title)
+        if source.get("files") or source.get("attachments") or source.get("executedDurationInSeconds"):
+            return _error("UNSUPPORTED_TEMPLATE", "This route cannot faithfully transfer workout files or history.")
+        result = {"library_id": library_id, "item_id": item_id, "athlete_id": athlete_id,
+                  "plan_id": plan_id, "date": date, "title": title, "dry_run": dry_run}
+        if plan_id is not None:
+            result.pop("date")
+            result.update(week=week, weekday=weekday)
+        scope = json.dumps([plan_id, str(destination_id), date, title.casefold()], ensure_ascii=False)
+        key = hashlib.sha256(scope.encode()).hexdigest()
+        directory = _copy_receipt_dir()
+        path = directory / f"{key}.json"
         try:
-            calendar = await http.get(list_url, headers=headers)
-            items = calendar.json() if calendar.status_code == 200 else None
-            items = items.get("data") if isinstance(items, dict) else items
-            if not isinstance(items, list):
-                return _error("PREFLIGHT_UNAVAILABLE", "Could not verify the destination calendar.")
-            if any(row.get("title") == title and str(row.get("prescribedDate") or date)[:10] == date
-                   for row in items if isinstance(row, dict)):
-                return _error("ALREADY_EXISTS_IN_TARGET", "A Strength workout with this title already exists.")
-            result = {"library_id": library_id, "item_id": item_id, "athlete_id": athlete_id,
-                      "plan_id": plan_id, "date": date, "title": title, "dry_run": dry_run}
-            if plan_id is not None:
-                result.pop("date")
-                result.update(week=week, weekday=weekday)
             if dry_run:
-                return result
-            response = await http.post(write_url, headers=headers, json={
-                "calendarId": destination_id, "workoutLibraryItemId": item_id, "prescribedDate": date,
-                "prescribedStartTime": None, "orderOnDay": None,
-            })
-            created = response.json().get("data") if response.is_success else None
-            wid = str((created or {}).get("id") or "")
-            if not wid.isdigit():
-                return _error("WRITE_UNVERIFIED", "Check destination before retrying the native copy.")
-            readback = await http.get(f"{root}/workouts/{wid}", headers=headers)
-            persisted = readback.json().get("data") if readback.status_code == 200 else None
-        except (httpx.RequestError, ValueError, AttributeError):
-            return _error("COPY_UNVERIFIED", "Check destination before retrying the native copy.")
-        if not isinstance(persisted, dict) or (
-            str(persisted.get("calendarId")) != str(destination_id)
-            or str(persisted.get("prescribedDate"))[:10] != date
-            or persisted.get("workoutType") != "StructuredStrength"
-            or persisted.get("title") != title
-            or persisted.get("instructions") != source.get("instructions")
-            or _prescribed_blocks(persisted.get("blocks")) != _prescribed_blocks(source.get("blocks"))
-        ):
-            return _error("READBACK_FAILED", "Native copy did not match the template.", workout_id=wid)
-        return {**result, "workout_id": wid, "verified": True}
+                return await _apply_native_template(
+                    http, headers, source, result, destination_id, date, list_url, write_url, path,
+                )
+            with _locked(directory, key):
+                return await _apply_native_template(
+                    http, headers, source, result, destination_id, date, list_url, write_url, path,
+                )
+        except TransferError as exc:
+            return _error(exc.code, str(exc))
+        except (OSError, ValueError, TypeError):
+            return _error("TRANSFER_STATE_UNAVAILABLE", "Could not verify the native transfer receipt.")
 
+
+async def _apply_native_template(
+    http: httpx.AsyncClient, headers: dict[str, str], source: dict[str, Any], result: dict[str, Any],
+    destination_id: int, date: str, list_url: str, write_url: str, receipt_path: Path,
+) -> dict[str, Any]:
+    binding = {key: result[key] for key in ("library_id", "item_id", "athlete_id", "plan_id")}
+    rows = await _native_slot_inventory(http, headers, list_url, date)
+    if rows is None:
+        return _error("PREFLIGHT_UNAVAILABLE", "Could not verify the destination calendar.")
+    baseline = {str(row["id"]) for row in rows}
+    receipt = _read_journal(receipt_path) if receipt_path.exists() or receipt_path.is_symlink() else None
+    if receipt is not None and receipt.get("binding") != binding:
+        return _error("TRANSFER_CONFLICT", "The destination slot has a receipt for a different source template.")
+    if receipt is not None and receipt.get("state") == "DENIED":
+        return _error("AUTH_OR_PERMISSION_DENIED", "The provider denied this transfer. Resolve its permission first.")
+    entries = receipt["entries"] if receipt is not None else {}
+    existing = [str(row["id"]) for row in rows if str(row.get("title") or "").casefold() == result["title"].casefold()]
+    if entries.get("workout_id") and entries["workout_id"] not in existing:
+        return _error("TRANSFER_RECONCILIATION_REQUIRED", "The ID in the transfer receipt is not in the expected slot.",
+                      workout_id=entries["workout_id"])
+    if any(wid in entries.get("baseline", []) for wid in existing):
+        return _error("TRANSFER_CONFLICT", "A matching title was already in the pre-write inventory.",
+                      candidate_ids=existing)
+    if len(existing) == 1:
+        wid = existing[0]
+        target = await strength._native_workout_detail(http, headers, wid)
+        differences = (_native_copy_differences(source, target, destination_id, date, wid)
+                       if target is not None else ["detail"])
+        if differences:
+            return _error("READBACK_FAILED", "Existing native copy could not be verified. No new copy was sent.",
+                          workout_id=wid, changed_fields=differences)
+        if receipt is not None and not result["dry_run"] and receipt.get("state") != "DONE_VERIFIED":
+            _persist(receipt_path, {**receipt, "state": "DONE_VERIFIED", "entries": {**entries, "workout_id": wid}})
+        return {**result, "workout_id": wid, "verified": True, "created": False, "provider_writes": 0}
+    if existing or receipt is not None:
+        return _error("TRANSFER_RECONCILIATION_REQUIRED",
+                      "The destination may already contain the native copy. No new copy was sent.",
+                      candidate_ids=existing)
+    if result["dry_run"]:
+        return {**result, "provider_writes": 0}
+    receipt = {"schema": "PLAN_TRANSFER_V1", "binding": binding,
+               "entries": {"baseline": sorted(baseline)}, "state": "INTENT"}
+    _persist(receipt_path, receipt)
+    wid = ""
+    try:
+        response = await http.post(write_url, headers=headers, json={
+            "calendarId": destination_id, "workoutLibraryItemId": result["item_id"], "prescribedDate": date,
+            "prescribedStartTime": None, "orderOnDay": None,
+        })
+        if response.status_code in (401, 403):
+            _persist(receipt_path, {**receipt, "state": "DENIED"})
+            return _error("AUTH_OR_PERMISSION_DENIED", "The provider denied the native transfer.")
+        created = response.json().get("data") if response.is_success else None
+        wid = str((created or {}).get("id") or "")
+    except (httpx.RequestError, ValueError, AttributeError):
+        pass
+    if not wid.isdigit():
+        after = await _native_slot_inventory(http, headers, list_url, date)
+        matches = [str(row["id"]) for row in after or [] if str(row["id"]) not in baseline
+                   and row.get("title") == result["title"]]
+        if len(matches) != 1:
+            return _error("WRITE_UNVERIFIED", "Native transfer recorded. Reconcile this same slot before retrying.",
+                          candidate_ids=matches)
+        wid = matches[0]
+    if wid in baseline:
+        return _error("WRITE_UNVERIFIED", "Provider returned an ID already present before copying.", workout_id=wid)
+    receipt["entries"]["workout_id"] = wid
+    _persist(receipt_path, receipt)
+    persisted = await strength._native_workout_detail(http, headers, wid)
+    differences = (_native_copy_differences(source, persisted, destination_id, date, wid)
+                   if persisted is not None else ["detail"])
+    if differences:
+        return _error("READBACK_FAILED", "Native copy exists or is pending verification. No second copy was sent.",
+                      workout_id=wid, changed_fields=differences)
+    _persist(receipt_path, {**receipt, "state": "DONE_VERIFIED"})
+    return {**result, "workout_id": wid, "verified": True, "created": True}
 
 async def copy_native_strength_to_library(
     client: TPClient, workout_id: int, library_id: int, title: str | None, dry_run: bool,
@@ -1331,12 +1447,26 @@ async def rename_native_strength_library_item(
     *,
     title_only: bool,
     description: str | None = None,
+    strength_duration_seconds: int | None = None,
+    strength_blocks: list[dict[str, Any]] | None = None,
+    prescription_edits: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Edit title or instructions of an owned native template, never an athlete copy.
+    """Update an owned native template in place, never an athlete copy.
 
     Called only after a successful classic read found no matching item.
     The legacy title_only flag excludes non-editorial mutation fields.
     """
+    if strength_duration_seconds is not None and not strength._positive_duration(strength_duration_seconds):
+        return _error("VALIDATION_ERROR", "strength_duration_seconds must be a positive integer.")
+    if strength_blocks is not None and prescription_edits is not None:
+        return _error("VALIDATION_ERROR", "Supply replacement blocks or individual prescription edits.")
+    if (strength_blocks is not None or prescription_edits is not None) and strength_duration_seconds is None:
+        return _error("DURATION_REQUIRED", "Supply the recalculated strength_duration_seconds.")
+    if strength_blocks is not None:
+        invalid = strength._validate_blocks(strength_blocks, allow_unresolved=True)
+        if invalid:
+            return _error("VALIDATION_ERROR", invalid)
     user = await client._get_user_data()
     if not isinstance(user, dict):
         return _error("AUTH_INVALID", "Could not resolve authenticated library owner.")
@@ -1352,7 +1482,7 @@ async def rename_native_strength_library_item(
     http, headers, err = await _native_session(client)
     if err or http is None or headers is None:
         return err or _error("AUTH_INVALID", "Native library session unavailable.")
-    async with http:
+    async with _NATIVE_CREATE_LOCK, http:
         rows, err = await _read_native_items_http(http, headers, library_id)
         if err:
             return err
@@ -1376,9 +1506,12 @@ async def rename_native_strength_library_item(
             return _error("PROVIDER_DRIFT", "Target is not an undated native Strength template.")
         if not title_only:
             return _error("UNSUPPORTED_NATIVE_UPDATE",
-                          "Native Strength library edits currently support title and instructions only.")
-        if name is None and description is None:
-            return _error("VALIDATION_ERROR", "Specify a title or instructions.")
+                          "Use native Strength fields instead of classic sport, structure or metrics.")
+        if all(value is None for value in (name, description, strength_duration_seconds, strength_blocks,
+                                           prescription_edits)):
+            return _error("VALIDATION_ERROR", "Specify a native field to edit.")
+        if strength_blocks is not None and not _undated_strength_template(source, library_id):
+            return _error("PROTECTED_RESOURCE", "Full block replacement requires an undated template without history.")
         if name is not None and (not isinstance(name, str) or not name.strip()):
             return _error("VALIDATION_ERROR", "Template title must not be empty.")
         new_title = name.strip() if name is not None else source.get("title")
@@ -1407,9 +1540,6 @@ async def rename_native_strength_library_item(
                 "kind": "native_strength", "library_id": library_id,
                 "item_id": item_id, "name": new_title, **extra,
             }
-        if (source.get("title") == new_title and workout.get("title") == new_title
-                and (description is None or workout.get("instructions") == description)):
-            return result(already_current=True)
         if any(
             _native_item_id(row) != item_id
             and str(row.get("title") or "").strip().casefold() == new_title.casefold()
@@ -1424,7 +1554,38 @@ async def rename_native_strength_library_item(
         expected_workout["title"] = new_title
         if description is not None:
             expected_workout["instructions"] = description
+        if strength_duration_seconds is not None:
+            expected_workout["prescribedDurationInSeconds"] = strength_duration_seconds
+        if prescription_edits is not None:
+            try:
+                strength._apply_prescription_edits(expected_workout, prescription_edits)
+            except ValueError as exc:
+                return _error("VALIDATION_ERROR", str(exc))
+        authored = None
+        if strength_blocks is not None:
+            try:
+                catalogue = await strength._resolve_block_exercises(
+                    strength_blocks, http, headers["Authorization"].removeprefix("Bearer "),
+                )
+                strength._assert_native_strength_media(strength_blocks, catalogue)
+                blocks = strength._build_strength_blocks(strength_blocks, catalogue)
+                authored = _authored_strength_blocks(blocks, catalogue)
+            except strength.ExerciseCatalogueError as exc:
+                return _error("EXERCISE_CATALOGUE_UNAVAILABLE", str(exc))
+            except ExerciseMediaGateError as exc:
+                return _error("EXERCISE_MEDIA_NOT_READY", str(exc))
+            expected_workout["blocks"] = blocks
+            expected_workout["snapshot"] = {
+                **(baseline.get("snapshot") or {}), **strength._recount(blocks),
+            }
+        if dry_run:
+            return {"kind": "native_strength", "dry_run": True, "provider_writes": 0,
+                    "library_id": library_id, "item_id": item_id, "name": new_title,
+                    "strength_duration_seconds": expected_workout.get("prescribedDurationInSeconds")}
+        if source.get("title") == new_title and expected_workout == baseline:
+            return result(already_current=True)
         before_ids = sorted(str(row.get("id")) for row in rows or [])
+        other_items = {str(row.get("id")): row for row in rows or [] if _native_item_id(row) != item_id}
         payload = {
             "id": source["id"], "libraryId": library_id, "title": new_title,
             "workout": copy.deepcopy(expected_workout),
@@ -1446,6 +1607,7 @@ async def rename_native_strength_library_item(
         if (
             len(verified) != 1
             or sorted(str(row.get("id")) for row in after or []) != before_ids
+            or {str(row.get("id")): row for row in after or [] if _native_item_id(row) != item_id} != other_items
         ):
             return _error("PROVIDER_DRIFT", "Native library membership changed during rename.")
         target = verified[0]
@@ -1455,7 +1617,15 @@ async def rename_native_strength_library_item(
                 and target.get("workoutLibraryItemType") == "ActivityWorkoutTemplate"):
             return _error("AMBIGUOUS_WRITE" if response is None else "READBACK_FAILED",
                           "Native rename was not verified; do not retry blindly.")
-        changed_paths = _native_difference_paths(expected_workout, target.get("workout"))
+        actual_workout = target.get("workout")
+        if (authored is not None and isinstance(actual_workout, dict)
+                and _undated_strength_template(target, library_id)):
+            try:
+                if _authored_strength_blocks(actual_workout["blocks"]) == authored:
+                    actual_workout = {**actual_workout, "blocks": expected_workout["blocks"]}
+            except (KeyError, TypeError, AttributeError):
+                pass
+        changed_paths = _native_difference_paths(expected_workout, actual_workout)
         if target.get("libraryId") != library_id:
             changed_paths.append("libraryId")
         if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
@@ -1484,6 +1654,8 @@ async def rename_native_strength_library_item(
                           "Native rename was not verified; do not retry blindly.")
         return result(
             already_current=False,
+            **({"strength_duration_seconds": strength_duration_seconds}
+               if strength_duration_seconds is not None else {}),
             provider_updated_fields=["workout.lastUpdatedAt"] if timestamp_changed else [],
         )
 
