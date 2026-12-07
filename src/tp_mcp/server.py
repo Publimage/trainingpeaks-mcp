@@ -1646,7 +1646,12 @@ TOOLS = [
     ),
     Tool(
         name="tp_create_library_item",
-        description="Save a workout template to a library.",
+        description=(
+            "Create a classic template or undated native Strength Builder template in a coach-owned library. "
+            "For native Strength use strength_blocks, strength_duration_seconds, seed_library_id and seed_item_id. "
+            "The seed is a native template identified with tp_get_library_items(native_strength=true). "
+            "Native calls default to read-only preview; use dry_run=false only when creation is approved."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -1665,8 +1670,20 @@ TOOLS = [
                 "tss": {"type": "number"},
                 "description": {"type": "string"},
                 "structure": {"type": "object", "description": "Interval structure (nested object)"},
+                "strength_blocks": {
+                    "type": "array", "minItems": 1, "items": {"type": "object"},
+                    "description": "Same ordered blocks, exercise IDs, notes and sets as tp_create_strength_workout.",
+                },
+                "strength_duration_seconds": {"type": "integer", "minimum": 1},
+                "seed_library_id": {"type": "string"},
+                "seed_item_id": {"type": "string"},
+                "dry_run": {"type": "boolean", "description": "Native Strength only. Defaults to true."},
             },
-            "required": ["library_id", "name", "sport_family_id", "sport_type_id"],
+            "required": ["library_id", "name"],
+            "oneOf": [
+                {"required": ["sport_family_id", "sport_type_id"], "not": {"required": ["strength_blocks"]}},
+                {"required": ["strength_blocks", "strength_duration_seconds", "seed_library_id", "seed_item_id"]},
+            ],
         },
     ),
     Tool(
@@ -2968,10 +2985,12 @@ async def _h_delete_lib(args): return await tp_delete_library(library_id=args["l
 async def _h_create_lib_item(args):
     return await tp_create_library_item(
         library_id=args["library_id"], name=args["name"],
-        sport_family_id=args["sport_family_id"], sport_type_id=args["sport_type_id"],
+        sport_family_id=args.get("sport_family_id"), sport_type_id=args.get("sport_type_id"),
         duration_hours=args.get("duration_hours"), tss=args.get("tss"),
         description=args.get("description"), structure=args.get("structure"),
-        distance_meters=args.get("distance_meters"),
+        distance_meters=args.get("distance_meters"), strength_blocks=args.get("strength_blocks"),
+        strength_duration_seconds=args.get("strength_duration_seconds"),
+        seed_library_id=args.get("seed_library_id"), seed_item_id=args.get("seed_item_id"), dry_run=args.get("dry_run"),
     )
 
 @_handler("tp_update_library_item")
