@@ -21,16 +21,16 @@ import asyncio
 import copy
 import hashlib
 import json
+import pathlib
 import re
 from datetime import date as calendar_date
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import httpx
 
+import tp_mcp.tools.plan_transfer_core as transfer_core
 import tp_mcp.tools.strength as strength
 from tp_mcp.client import TPClient
-from tp_mcp.tools.plan_transfer_core import TransferError, _locked, _persist, _read_journal
 from tp_mcp.tools.strength import _access, _headers, STRENGTH_API_BASE
 from tp_mcp.tools.exercise_media_gate import (
     ExerciseMediaGateError,
@@ -842,8 +842,8 @@ def _prescribed_blocks(value: Any) -> Any:
     }
 
 
-def _copy_receipt_dir() -> Path:
-    return Path.home() / ".local" / "share" / "tp-mcp" / "native-library-transfers"
+def _copy_receipt_dir() -> pathlib.Path:
+    return pathlib.Path.home() / ".local" / "share" / "tp-mcp" / "native-library-transfers"
 
 
 async def _native_slot_inventory(
@@ -953,11 +953,11 @@ async def schedule_native_strength_template(
                 return await _apply_native_template(
                     http, headers, source, result, destination_id, date, list_url, write_url, path,
                 )
-            with _locked(directory, key):
+            with transfer_core._locked(directory, key):
                 return await _apply_native_template(
                     http, headers, source, result, destination_id, date, list_url, write_url, path,
                 )
-        except TransferError as exc:
+        except transfer_core.TransferError as exc:
             return _error(exc.code, str(exc))
         except (OSError, ValueError, TypeError):
             return _error("TRANSFER_STATE_UNAVAILABLE", "Could not verify the native transfer receipt.")
@@ -965,14 +965,15 @@ async def schedule_native_strength_template(
 
 async def _apply_native_template(
     http: httpx.AsyncClient, headers: dict[str, str], source: dict[str, Any], result: dict[str, Any],
-    destination_id: int, date: str, list_url: str, write_url: str, receipt_path: Path,
+    destination_id: int, date: str, list_url: str, write_url: str, receipt_path: pathlib.Path,
 ) -> dict[str, Any]:
     binding = {key: result[key] for key in ("library_id", "item_id", "athlete_id", "plan_id")}
     rows = await _native_slot_inventory(http, headers, list_url, date)
     if rows is None:
         return _error("PREFLIGHT_UNAVAILABLE", "Could not verify the destination calendar.")
     baseline = {str(row["id"]) for row in rows}
-    receipt = _read_journal(receipt_path) if receipt_path.exists() or receipt_path.is_symlink() else None
+    receipt = (transfer_core._read_journal(receipt_path)
+               if receipt_path.exists() or receipt_path.is_symlink() else None)
     if receipt is not None and receipt.get("binding") != binding:
         return _error("TRANSFER_CONFLICT", "The destination slot has a receipt for a different source template.")
     if receipt is not None and receipt.get("state") == "DENIED":
@@ -991,10 +992,14 @@ async def _apply_native_template(
         differences = (_native_copy_differences(source, target, destination_id, date, wid)
                        if target is not None else ["detail"])
         if differences:
-            return _error("READBACK_FAILED", "Existing native copy could not be verified. No new copy was sent.",
+            code = ("DESTINATION_CHANGED" if receipt and receipt.get("state") == "DONE_VERIFIED"
+                    else "READBACK_FAILED")
+            return _error(code, "Existing native copy differs from the template. No new copy was sent.",
                           workout_id=wid, changed_fields=differences)
         if receipt is not None and not result["dry_run"] and receipt.get("state") != "DONE_VERIFIED":
-            _persist(receipt_path, {**receipt, "state": "DONE_VERIFIED", "entries": {**entries, "workout_id": wid}})
+            transfer_core._persist(
+                receipt_path, {**receipt, "state": "DONE_VERIFIED", "entries": {**entries, "workout_id": wid}},
+            )
         return {**result, "workout_id": wid, "verified": True, "created": False, "provider_writes": 0}
     if existing or receipt is not None:
         return _error("TRANSFER_RECONCILIATION_REQUIRED",
@@ -1004,7 +1009,7 @@ async def _apply_native_template(
         return {**result, "provider_writes": 0}
     receipt = {"schema": "PLAN_TRANSFER_V1", "binding": binding,
                "entries": {"baseline": sorted(baseline)}, "state": "INTENT"}
-    _persist(receipt_path, receipt)
+    transfer_core._persist(receipt_path, receipt)
     wid = ""
     try:
         response = await http.post(write_url, headers=headers, json={
@@ -1012,7 +1017,7 @@ async def _apply_native_template(
             "prescribedStartTime": None, "orderOnDay": None,
         })
         if response.status_code in (401, 403):
-            _persist(receipt_path, {**receipt, "state": "DENIED"})
+            transfer_core._persist(receipt_path, {**receipt, "state": "DENIED"})
             return _error("AUTH_OR_PERMISSION_DENIED", "The provider denied the native transfer.")
         created = response.json().get("data") if response.is_success else None
         wid = str((created or {}).get("id") or "")
@@ -1029,14 +1034,14 @@ async def _apply_native_template(
     if wid in baseline:
         return _error("WRITE_UNVERIFIED", "Provider returned an ID already present before copying.", workout_id=wid)
     receipt["entries"]["workout_id"] = wid
-    _persist(receipt_path, receipt)
+    transfer_core._persist(receipt_path, receipt)
     persisted = await strength._native_workout_detail(http, headers, wid)
     differences = (_native_copy_differences(source, persisted, destination_id, date, wid)
                    if persisted is not None else ["detail"])
     if differences:
         return _error("READBACK_FAILED", "Native copy exists or is pending verification. No second copy was sent.",
                       workout_id=wid, changed_fields=differences)
-    _persist(receipt_path, {**receipt, "state": "DONE_VERIFIED"})
+    transfer_core._persist(receipt_path, {**receipt, "state": "DONE_VERIFIED"})
     return {**result, "workout_id": wid, "verified": True, "created": True}
 
 async def copy_native_strength_to_library(

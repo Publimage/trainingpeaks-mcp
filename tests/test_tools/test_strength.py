@@ -737,6 +737,25 @@ class TestNativeLifecycle:
         assert result["error_code"] == "PROTECTED_RESOURCE"
         http.post.assert_not_awaited()
 
+    async def test_private_plan_moves_in_place_with_relative_day_and_duration(self):
+        doc = {"workoutType": "StructuredStrength", "id": "110", "calendarId": 77,
+               "prescribedDate": "2026-08-03", "prescribedStartTime": "2026-08-03T08:30:00",
+               "prescribedDurationInSeconds": 1800, "title": "LAB", "blocks": []}
+        expected = {**doc, "prescribedDate": "2026-08-11", "prescribedStartTime": "2026-08-11T08:30:00",
+                    "prescribedDurationInSeconds": 1920}
+        http = _mock_get_then_post(doc)
+        http.get.side_effect = [http.get.return_value, _mock_http(200, {"data": expected}).get.return_value]
+        with patch("tp_mcp.tools.strength._private_strength_plan", return_value={
+            "planPersonId": 77, "startDate": "2026-08-05",
+        }):
+            result = await self._run(
+                http, workout_id=doc["id"], plan_id=23, move_to_week=2, move_to_weekday=1,
+                strength_duration_seconds=1920,
+            )
+        assert result["readback_verified"]
+        assert _posted(http) == expected
+        assert http.post.await_args.args[0].endswith("/plans/23/workouts/save")
+
     async def test_planned_prescription_requires_duration(self):
         history, edit = _completed_workout_with_prescription()
         doc = {key: value for key, value in history.items()
