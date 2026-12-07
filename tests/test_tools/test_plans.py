@@ -98,6 +98,77 @@ def _get_router(ep, **k):
     return APIResponse(success=True, data=_DETAIL)
 
 
+@pytest.mark.parametrize(("reported_count", "expected_match"), [(5, True), (9, False)])
+async def test_native_strength_inventory_for_arbitrary_plan(reported_count, expected_match):
+    plan = {**_DETAIL, "startDate": "2018-12-19", "planPersonId": 857321, "workoutCount": reported_count}
+    client = _client_with(lambda ep, **_: APIResponse(
+        success=True, data=_WORKOUTS if "/workouts/" in ep else plan,
+    ))
+    with (
+        patch("tp_mcp.tools.plans.TPClient") as factory,
+        patch("tp_mcp.tools.plan_transfer_provider.httpx.AsyncClient", return_value=AsyncMock()),
+        patch("tp_mcp.tools.plans.tp_get_training_plan_notes", return_value={"notes": [], "count": 0}),
+        patch("tp_mcp.tools.plan_transfer_provider.TrainingPeaksTransferGateway._native",
+              return_value=[
+                  {"id": "201", "prescribedDate": "2018-12-24", "workoutType": "StructuredStrength"},
+                  {"workoutId": "202", "prescribedDate": "2018-12-19", "workoutType": "StructuredStrength",
+                   "calendarId": 857321, "title": "Squat", "prescribedDurationInSeconds": 1200},
+              ]) as native,
+    ):
+        factory.return_value.__aenter__.return_value = client
+        result = await tp_get_training_plan_workouts(163992, include_native_strength=True)
+    native.assert_awaited_once_with("GET", "/rx/activity/v1/plans/163992/workouts/2018-12-17/2019-01-02")
+    assert result["count"] == 3
+    assert result["native_strength"] == {
+        "status": "ok", "count": 2, "classic_count": 3, "observed_count": 5,
+        "provider_count": reported_count, "count_matches": expected_match,
+        "workouts": [
+            {"workout_id": "202", "week": 1, "weekday": 2, "title": "Squat", "duration_seconds": 1200},
+            {"workout_id": "201", "week": 2, "weekday": 0, "title": None, "duration_seconds": None},
+        ],
+    }
+    client.post.assert_not_awaited()
+
+
+async def test_native_strength_inventory_checks_detail_when_membership_row_omits_type():
+    plan = {**_DETAIL, "planPersonId": 857321, "workoutCount": 4}
+    client = _client_with(lambda ep, **_: APIResponse(
+        success=True, data=_WORKOUTS if "/workouts/" in ep else plan,
+    ))
+    summary = {"id": "201", "prescribedDate": "2018-12-19"}
+    detail = {**summary, "calendarId": 857321, "workoutType": "StructuredStrength"}
+    with (
+        patch("tp_mcp.tools.plans.TPClient") as factory,
+        patch("tp_mcp.tools.plans.tp_get_training_plan_notes", return_value={"notes": [], "count": 0}),
+        patch("tp_mcp.tools.plan_transfer_provider.httpx.AsyncClient", return_value=AsyncMock()),
+        patch("tp_mcp.tools.plan_transfer_provider.TrainingPeaksTransferGateway._native",
+              side_effect=[[summary], detail]) as native,
+    ):
+        factory.return_value.__aenter__.return_value = client
+        result = await tp_get_training_plan_workouts(163992, include_native_strength=True)
+    native.assert_awaited_with("GET", "/rx/activity/v1/workouts/201")
+    assert result["native_strength"]["count_matches"] is True
+
+
+async def test_native_strength_wrong_membership_preserves_classic_inventory():
+    plan = {**_DETAIL, "planPersonId": 857321}
+    client = _client_with(lambda ep, **_: APIResponse(
+        success=True, data=_WORKOUTS if "/workouts/" in ep else plan,
+    ))
+    with (
+        patch("tp_mcp.tools.plans.TPClient") as factory,
+        patch("tp_mcp.tools.plan_transfer_provider.httpx.AsyncClient", return_value=AsyncMock()),
+        patch("tp_mcp.tools.plans.tp_get_training_plan_notes", return_value={"notes": [], "count": 0}),
+        patch("tp_mcp.tools.plan_transfer_provider.TrainingPeaksTransferGateway._native",
+              return_value=[{"id": "201", "calendarId": 999, "prescribedDate": "2018-12-19",
+                             "workoutType": "StructuredStrength"}]),
+    ):
+        factory.return_value.__aenter__.return_value = client
+        result = await tp_get_training_plan_workouts(163992, include_native_strength=True)
+    assert result["count"] == 3
+    assert result["native_strength"] == {"status": "unavailable", "error_code": "STRENGTH_MEMBERSHIP_UNVERIFIED"}
+
+
 @pytest.mark.asyncio
 async def test_get_workouts_lays_out_by_week_day():
     inst = _client_with(_get_router)
