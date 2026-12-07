@@ -756,6 +756,64 @@ class TestNativeLifecycle:
         assert _posted(http) == expected
         assert http.post.await_args.args[0].endswith("/plans/23/workouts/save")
 
+    @pytest.mark.parametrize("plan_id,mode,drift", [
+        (None, "replace", None),
+        (23, "replace", None),
+        (None, "append", None),
+        (23, "replace", "reps"),
+        (None, "replace", "video"),
+        (None, "replace", "missing_video"),
+        (None, "replace", "calculated_as_complete"),
+        (None, "append", "existing"),
+    ])
+    async def test_new_block_readback_accepts_provider_enrichment_only(self, plan_id, mode, drift):
+        calendar_id = 77 if plan_id else TEST_ATHLETE_ID
+        doc = {"workoutType": "StructuredStrength", "id": "110", "calendarId": calendar_id,
+               "prescribedDate": "2026-08-03", "prescribedDurationInSeconds": 300,
+               "blocks": [{"id": "existing", "title": "Keep me", "prescriptions": []}]}
+        catalogue = {"144": {"id": "144", "title": "Goblet Squat", "videoUrl": "https://youtu.be/xQrRzGYsiyo"}}
+        http = _mock_get_then_post(doc)
+
+        async def readback(*args, **kwargs):
+            if http.get.await_count == 1:
+                return _mock_http(200, {"data": deepcopy(doc)}).get.return_value
+            actual = deepcopy(_posted(http))
+            block = actual["blocks"][-1]
+            block.update(id="native-block-id", title="Goblet Squat", isComplete=False)
+            rx = block["prescriptions"][0]
+            rx.update(id="native-rx-id", setSummaryTemplate="{Reps} reps")
+            rx["parameters"][0].update(id="native-column-id", title="Reps")
+            rx["sets"][0].update(id="native-set-id", isComplete=False)
+            rx["exercise"].update(videoUrl=catalogue["144"]["videoUrl"], ownerId=2000301)
+            if drift == "reps":
+                rx["sets"][0]["parameterValues"][0]["prescribedValue"] = "9"
+            elif drift == "video":
+                rx["exercise"]["videoUrl"] = "https://youtu.be/other"
+            elif drift == "missing_video":
+                del rx["exercise"]["videoUrl"]
+            elif drift == "calculated_as_complete":
+                rx["sets"][0]["isComplete"] = True
+            elif drift == "existing":
+                actual["blocks"][0]["title"] = "Changed unexpectedly"
+            return _mock_http(200, {"data": actual}).get.return_value
+
+        http.get.side_effect = readback
+        with (
+            patch("tp_mcp.tools.strength._private_strength_plan", return_value={"planPersonId": 77}),
+            patch("tp_mcp.tools.strength._resolve_block_exercises", return_value=catalogue),
+        ):
+            result = await self._run(
+                http, workout_id=doc["id"], plan_id=plan_id, mode=mode, strength_duration_seconds=390,
+                blocks=[{"exercises": [{"id": "144", "sets": [{"Reps": 6}, {"Reps": 8}]}]}],
+            )
+        if drift is None:
+            assert result["readback_verified"] is True
+        else:
+            assert result["error_code"] == "READBACK_FAILED"
+            assert result["changed_fields"] == ["blocks"]
+        assert http.post.await_count == 1
+        assert http.get.await_count == 2
+
     async def test_planned_prescription_requires_duration(self):
         history, edit = _completed_workout_with_prescription()
         doc = {key: value for key, value in history.items()
