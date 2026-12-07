@@ -17,10 +17,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from tp_mcp.tools.exercise_media_gate import (
-    assert_exercise_media_ready,
-    normalize_media_sport,
-)
+from tp_mcp.tools.plan_workout_writer import put_plan_workout, stable, validate_reviewed_media_delta
 
 try:
     from scripts.ironman_jobs.plan_patch_batch_core import (
@@ -82,34 +79,6 @@ def load_config(path: Path = MANIFEST_FILE) -> dict[str, Any]:
 
 
 
-def validate_reviewed_media_delta(
-    current: dict[str, Any], fields_after: dict[str, Any],
-    *, surface: str,
-) -> None:
-    """Shared preflight for plan publications that alter exercise-facing content."""
-    if not ({"description", "structure"} & set(fields_after)):
-        return
-    proposed = dict(current)
-    proposed.update(fields_after)
-    assert_exercise_media_ready(
-        proposed.get("description"),
-        sport=normalize_media_sport(proposed.get("workoutTypeValueId")),
-        surface=surface,
-        title=str(proposed.get("title") or ""),
-        structure=proposed.get("structure"),
-    )
-
-
-def stable(obj: Any) -> Any:
-    # TP can refresh write timestamps without changing the prescription.
-    if isinstance(obj, dict):
-        return {key: stable(value) for key, value in obj.items()
-                if key not in {"lastModifiedDate", "lastModified", "modifiedAt"}}
-    if isinstance(obj, list):
-        return [stable(x) for x in obj]
-    return obj
-
-
 class ReviewedPlanGateway(TrainingPeaksPlanReadGateway):
     """Only PUT existing plan copies that match the reviewed item's ID & delta."""
 
@@ -149,10 +118,7 @@ class ReviewedPlanGateway(TrainingPeaksPlanReadGateway):
             current, row["after"], surface="training-plan:reviewed-patch",
         )
         # Proven, plan-scoped endpoint; never an athlete-calendar update.
-        reply = await self.client._request(
-            "PUT", f"/plans/v1/plans/{plan_id}/workouts/{workout_id}",
-            json=payload, _retry_on_401=False
-        )
+        reply = await put_plan_workout(self.client, plan_id, workout_id, payload)
         if reply.is_error:
             code = getattr(reply, "error_code", None)
             raise PlanPatchStop("TRAININGPEAKS_WRITE_FAILED_" + str(code))

@@ -295,6 +295,7 @@ async def tp_get_training_plan_workouts(
                 rel = (date_type.fromisoformat(wd) - relative_monday).days + 1
             out.append({
                 "workout_id": _plan_workout_id(w),
+                "workout_date": wd or None,
                 "week": ((rel - 1) // 7 + 1) if rel else None,
                 "day": rel,
                 "sport": _SPORT_BY_TYPE.get(w.get("workoutTypeValueId"), str(w.get("workoutTypeValueId"))),

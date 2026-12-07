@@ -87,6 +87,30 @@ def _writable_plan_anchor(plan: Any, plan_id: int, title: str, owner: int) -> st
     return str(start - timedelta(days=start.weekday()))
 
 
+def _plan_span(plan: dict[str, Any], anchor: str) -> int:
+    start = _day(plan.get("startDate"))
+    weeks, days = plan.get("weekCount"), plan.get("dayCount")
+    _need(type(weeks) is int and weeks >= 0 and (days is None or type(days) is int and days >= 0),
+          "PLAN_RANGE_INVALID")
+    span = max(cast(int, weeks) * 7, (days or 0) + (start - _day(anchor)).days)
+    _need(0 < span <= MAX_PLAN_DAYS, "PLAN_RANGE_INVALID")
+    return span
+
+
+async def _library_template(
+    client: TPClient, library_ids: list[dict[str, Any]], libs: dict[int, list[dict[str, Any]]],
+    lib_id: int, item_id: int, title: str,
+) -> dict[str, Any]:
+    if lib_id not in libs:
+        _need(sum(str(row.get("exerciseLibraryId", row.get("id"))) == str(lib_id)
+                  for row in library_ids) == 1, "SOURCE_LIBRARY_NOT_ACCESSIBLE")
+        libs[lib_id] = _rows(await _get(client, f"/exerciselibrary/v2/libraries/{lib_id}/items"),
+                            "SOURCE_INVENTORY_INVALID")
+    candidates = [row for row in libs[lib_id] if row.get("exerciseLibraryItemId") == item_id]
+    _need(len(candidates) == 1 and candidates[0].get("itemName") == title, "SOURCE_UNVERIFIED")
+    return candidates[0]
+
+
 async def _manifest(
     client: TPClient, plan_id: int, expected_title: str, items: list[dict[str, Any]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -95,14 +119,10 @@ async def _manifest(
     owner = coach.get("personId") if isinstance(coach, dict) else None
     _need(type(owner) is int and owner > 0, "PROTECTED_RESOURCE")
     anchor = _writable_plan_anchor(plan, plan_id, expected_title, owner)
-    start = _day(plan.get("startDate"))
-    weeks, days = plan.get("weekCount"), plan.get("dayCount")
-    _need(type(weeks) is int and weeks >= 0 and (days is None or type(days) is int and days >= 0),
-          "PLAN_RANGE_INVALID")
-    span = max(weeks * 7, (days or 0) + (start - _day(anchor)).days)
+    span = _plan_span(plan, anchor)
     _need(0 < span <= MAX_PLAN_DAYS, "PLAN_RANGE_INVALID")
     library_ids = _rows(await _get(client, "/exerciselibrary/v2/libraries"), "LIBRARY_INVENTORY_INVALID")
-    libs = {}
+    libs: dict[int, list[dict[str, Any]]] = {}
     manifest = []
     seen = set()
     for item in items:
@@ -117,14 +137,8 @@ async def _manifest(
         _need(offset < span, "TARGET_SLOT_OUTSIDE_PLAN")
         date = str(_day(anchor) + timedelta(days=offset))
         lib_id, item_id = int(lib), int(template)
-        if lib_id not in libs:
-            _need(sum(str(row.get("exerciseLibraryId", row.get("id"))) == str(lib_id)
-                      for row in library_ids) == 1, "SOURCE_LIBRARY_NOT_ACCESSIBLE")
-            libs[lib_id] = _rows(await _get(client, f"/exerciselibrary/v2/libraries/{lib_id}/items"),
-                                "SOURCE_INVENTORY_INVALID")
-        candidates = [row for row in libs[lib_id] if row.get("exerciseLibraryItemId") == item_id]
-        _need(len(candidates) == 1 and candidates[0].get("itemName") == title, "SOURCE_UNVERIFIED")
-        prescription = _prescription(candidates[0], source=True)
+        candidate = await _library_template(client, library_ids, libs, lib_id, item_id, title)
+        prescription = _prescription(candidate, source=True)
         _need(type(prescription["sport"]) is int and 1 <= prescription["sport"] <= 13
               and isinstance(prescription["structure"], dict)
               and bool(prescription["structure"].get("structure"))
