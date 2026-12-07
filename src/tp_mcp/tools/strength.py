@@ -447,20 +447,12 @@ def _assert_native_strength_media(
     )
 
 
-def _build_payload(
-    athlete_id: int,
-    date: str,
-    title: str,
-    blocks: list[dict[str, Any]],
-    instructions: str | None,
-    catalogue: dict[str, dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    catalogue = _catalogue() if catalogue is None else catalogue
+def _build_strength_blocks(
+    blocks: list[dict[str, Any]], catalogue: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
     blocks_out = []
-    total_sets = 0
     for block in blocks:
         prescs = [_build_prescription(ex, catalogue) for ex in block["exercises"]]
-        total_sets += sum(len(p["sets"]) for p in prescs)
         blocks_out.append(
             {
                 "id": _u(),
@@ -470,6 +462,20 @@ def _build_payload(
                 "prescriptions": prescs,
             }
         )
+    return blocks_out
+
+
+def _build_payload(
+    athlete_id: int,
+    date: str,
+    title: str,
+    blocks: list[dict[str, Any]],
+    instructions: str | None,
+    catalogue: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    catalogue = _catalogue() if catalogue is None else catalogue
+    blocks_out = _build_strength_blocks(blocks, catalogue)
+    total_sets = sum(len(p["sets"]) for b in blocks_out for p in b["prescriptions"])
     return {
         "id": _u(),
         "workoutType": "StructuredStrength",
