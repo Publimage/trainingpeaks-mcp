@@ -970,11 +970,12 @@ TOOLS = [
         description="Read a Training Plan calendar: all workouts by week/day "
                     "(sport, title, description, duration, TSS, has_structure), "
                     "plus native plan calendar notes with separate notes-readback status. "
-                    "Read-only; does not touch an athlete calendar.",
+                    "Optionally include native Strength IDs and reconcile the provider count. Read-only.",
         input_schema={
             "type": "object",
             "properties": {
                 "plan_id": {"type": "integer", "description": "Plan id"},
+                "include_native_strength": {"type": "boolean", "default": False},
             },
             "required": ["plan_id"],
         },
@@ -2752,7 +2753,10 @@ async def _h_get_training_plan_notes(args):
     return await tp_get_training_plan_notes(plan_id=args["plan_id"])
 
 @_handler("tp_get_training_plan_workouts")
-async def _h_get_training_plan_workouts(args): return await tp_get_training_plan_workouts(plan_id=args["plan_id"])
+async def _h_get_training_plan_workouts(args):
+    return await tp_get_training_plan_workouts(
+        plan_id=args["plan_id"], include_native_strength=args.get("include_native_strength", False),
+    )
 
 @_handler("tp_apply_training_plan")
 async def _h_apply_training_plan(args):

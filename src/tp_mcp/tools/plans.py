@@ -21,10 +21,20 @@ from datetime import date as date_type
 from datetime import timedelta
 from typing import Any
 
+import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from tp_mcp.client import TPClient
 from tp_mcp.tools._validation import format_validation_error
+from tp_mcp.tools.plan_transfer_core import TransferError
+from tp_mcp.tools.plan_transfer_provider import (
+    MAX_PLAN_DAYS,
+    TrainingPeaksTransferGateway,
+    _day,
+    _identity,
+    _need,
+    _rows,
+)
 
 logger = logging.getLogger("tp-mcp")
 
@@ -200,7 +210,63 @@ def _plan_workout_id(workout: dict[str, Any]) -> int | None:
     return matches[0] if matches and len(set(matches)) == 1 else None
 
 
-async def tp_get_training_plan_workouts(plan_id: int | str) -> dict[str, Any]:
+async def _plan_native_strength_inventory(
+    client: TPClient, plan_id: int, classic_count: int,
+) -> dict[str, Any]:
+    """Read the exact plan's native membership and reconcile provider counts."""
+    try:
+        async with TrainingPeaksTransferGateway(client=client) as gateway:
+            plan = await gateway._get(f"/plans/v1/plans/{plan_id}")
+            calendar_id = plan.get("planPersonId")
+            _need(plan.get("planId") == plan_id and type(calendar_id) is int and calendar_id > 0,
+                  "PLAN_IDENTITY_MISMATCH")
+            start = _day(plan.get("startDate"))
+            anchor = start - timedelta(days=start.weekday())
+            weeks, days = plan.get("weekCount"), plan.get("dayCount")
+            _need(type(weeks) is int and weeks >= 0 and (days is None or type(days) is int and days >= 0),
+                  "PLAN_RANGE_INVALID")
+            span = max(weeks * 7, (days or 0) + (start - anchor).days)
+            _need(0 < span <= MAX_PLAN_DAYS, "PLAN_RANGE_INVALID")
+            end = anchor + timedelta(days=span)
+            rows = _rows(await gateway._native("GET", f"/rx/activity/v1/plans/{plan_id}/workouts/{anchor}/{end}"),
+                         "STRENGTH_INVENTORY_INVALID")
+            workouts = []
+            seen = set()
+            for row in rows:
+                wid = _identity(row, "id", "workoutId")
+                if "workoutType" not in row:
+                    detail = await gateway._native("GET", f"/rx/activity/v1/workouts/{wid}")
+                    _need(isinstance(detail, dict) and _identity(detail, "id") == wid
+                          and detail.get("calendarId") == calendar_id
+                          and _day(detail.get("prescribedDate")) == _day(row.get("prescribedDate")),
+                          "STRENGTH_MEMBERSHIP_UNVERIFIED")
+                    row = detail
+                _need(row.get("workoutType") == "StructuredStrength", "UNEXPECTED_NATIVE_WORKOUT_TYPE")
+                offset = (_day(row.get("prescribedDate")) - anchor).days
+                _need(wid not in seen and 0 <= offset < span
+                      and row.get("calendarId", calendar_id) == calendar_id, "STRENGTH_MEMBERSHIP_UNVERIFIED")
+                seen.add(wid)
+                workouts.append({
+                    "workout_id": wid, "week": offset // 7 + 1, "weekday": offset % 7,
+                    "title": row.get("title"), "duration_seconds": row.get("prescribedDurationInSeconds"),
+                })
+        workouts.sort(key=lambda item: (item["week"], item["weekday"], int(item["workout_id"])))
+        reported = plan.get("workoutCount")
+        observed = classic_count + len(workouts)
+        count_matches = (reported == observed) if type(reported) is int and reported >= 0 else None
+        return {"status": "ok", "workouts": workouts, "count": len(workouts),
+                "classic_count": classic_count, "observed_count": observed,
+                "provider_count": reported if type(reported) is int and reported >= 0 else None,
+                "count_matches": count_matches}
+    except TransferError as exc:
+        return {"status": "unavailable", "error_code": exc.code}
+    except (httpx.RequestError, OverflowError):
+        return {"status": "unavailable", "error_code": "NATIVE_INVENTORY_UNAVAILABLE"}
+
+
+async def tp_get_training_plan_workouts(
+    plan_id: int | str, include_native_strength: bool = False,
+) -> dict[str, Any]:
     """All workouts of a plan, laid out by week/day (slim — title/description/
     duration/TSS/has_structure; full structure is omitted to keep the payload
     small, but is used internally by tp_apply_training_plan)."""
@@ -250,6 +316,9 @@ async def tp_get_training_plan_workouts(plan_id: int | str) -> dict[str, Any]:
         result: dict[str, Any] = {
             "plan_id": v.plan_id, "workouts": out, "count": len(out),
         }
+
+        if include_native_strength:
+            result["native_strength"] = await _plan_native_strength_inventory(client, v.plan_id, len(out))
 
         # Notes are part of the Training Plan's relative-week calendar, but
         # TrainingPeaks exposes them via a DIFFERENT endpoint. Include them
