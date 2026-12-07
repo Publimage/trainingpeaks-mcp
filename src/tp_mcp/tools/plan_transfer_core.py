@@ -606,7 +606,18 @@ INTENT/UNCERTAIN entries may be reconciled by readback, never recreated.
         _need(len(entries) == len(items) and all(e["state"] == "VERIFIED" for e in entries.values()),
               "INCOMPLETE", "Not every source object has a verified destination.")
         _need(await gateway.verify_source(snapshot) is True, "SOURCE_CHANGED", "Source preservation failed.")
+        # Also fills in older receipts during a successful readback of the exact
+        # original source version. A changed source never seeds a historical baseline.
+        for item in items:
+            if item.kind == "classic":
+                entries[_key(item)].setdefault("revision_base", _classic_revision_base(item))
         journal["state"] = "DONE_VERIFIED"
         _persist(path, journal)
         return _summary(request, snapshot, "DONE_VERIFIED", journal, create_calls_this_run=created,
                         next_step="Transfer complete; repeating this request performs readback only.")
+
+
+def _classic_revision_base(item: TransferItem) -> dict[str, Any]:
+    from tp_mcp.tools.workout_revision import TRANSFER_FIELDS, TRANSFER_IDENTITY_FIELDS, projection
+
+    return projection(item.content, TRANSFER_FIELDS | TRANSFER_IDENTITY_FIELDS)

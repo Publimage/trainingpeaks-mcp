@@ -1,4 +1,4 @@
-"""Provider primitives shared by the reviewed and library-driven plan editors."""
+"""Provider primitives shared by the reviewed workout editors."""
 
 from typing import Any
 
@@ -18,7 +18,7 @@ def stable(obj: Any) -> Any:
 def validate_reviewed_media_delta(
     current: dict[str, Any], fields_after: dict[str, Any], *, surface: str,
 ) -> None:
-    if not ({"description", "structure"} & fields_after.keys()):
+    if not ({"description", "structure", "structuredWorkout"} & fields_after.keys()):
         return
     proposed = {**current, **fields_after}
     assert_exercise_media_ready(
@@ -26,7 +26,7 @@ def validate_reviewed_media_delta(
         sport=normalize_media_sport(proposed.get("workoutTypeValueId")),
         surface=surface,
         title=str(proposed.get("title") or ""),
-        structure=proposed.get("structure"),
+        structure=proposed.get("structure") or proposed.get("structuredWorkout"),
     )
 
 
@@ -35,3 +35,16 @@ async def put_plan_workout(client: Any, plan_id: int, workout_id: int, payload: 
         "PUT", f"/plans/v1/plans/{plan_id}/workouts/{workout_id}",
         json=payload, _retry_on_401=False,
     )
+
+
+def athlete_workout_path(athlete_id: int, workout_id: int | str) -> str:
+    return f"/fitness/v6/athletes/{athlete_id}/workouts/{workout_id}"
+
+
+async def put_athlete_workout(
+    client: Any, athlete_id: int, workout_id: int | str, payload: dict[str, Any], *, retry_auth: bool,
+) -> Any:
+    path = athlete_workout_path(athlete_id, workout_id)
+    if retry_auth:
+        return await client.put(path, json=payload)
+    return await client._request("PUT", path, json=payload, _retry_on_401=False)

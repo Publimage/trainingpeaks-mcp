@@ -22,6 +22,7 @@ from tp_mcp.tools.exercise_media_gate import (
     assert_exercise_media_ready,
     normalize_media_sport,
 )
+from tp_mcp.tools.plan_workout_writer import athlete_workout_path, put_athlete_workout
 from tp_mcp.tools.structure import (
     build_wire_structure,
     compute_if_tss,
@@ -660,7 +661,7 @@ async def tp_update_workout(
             }
 
         # GET existing workout
-        get_endpoint = f"/fitness/v6/athletes/{athlete_id}/workouts/{params.workout_id}"
+        get_endpoint = athlete_workout_path(athlete_id, params.workout_id)
         get_response = await client.get(get_endpoint)
 
         if get_response.is_error:
@@ -741,8 +742,7 @@ async def tp_update_workout(
                         "message": str(exc)}
 
         # PUT updated workout
-        put_endpoint = f"/fitness/v6/athletes/{athlete_id}/workouts/{params.workout_id}"
-        put_response = await client.put(put_endpoint, json=existing)
+        put_response = await put_athlete_workout(client, athlete_id, params.workout_id, existing, retry_auth=True)
 
         if put_response.is_error:
             return {

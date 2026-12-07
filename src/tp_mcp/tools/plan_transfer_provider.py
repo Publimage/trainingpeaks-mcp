@@ -22,6 +22,7 @@ import httpx
 
 from tp_mcp.client import TPClient
 from tp_mcp.tools.plan_transfer_core import PlanSnapshot, TransferError, TransferItem, TransferRequest
+from tp_mcp.tools.plan_workout_writer import athlete_workout_path
 from tp_mcp.tools.strength import STRENGTH_API_BASE, _headers
 
 OWNER_ID = 2116886
@@ -216,24 +217,19 @@ def _classic(row: dict[str, Any], *, source: bool) -> dict[str, Any]:
     return result
 
 
-def _classic_content_equivalent(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
-    """Allow only the observed athlete-side computed velocity (m/s).
-
-    TrainingPeaks may derive velocity from prescribed metres and hours when
-    the source has explicit null. No prescribed field or structure may differ.
-    Never change source normalization/fingerprint or accept a changed explicit
-    speed. Keep other provider transformations strict until independently proven.
-    """
-    if ("velocityPlanned" not in expected or expected["velocityPlanned"] is not None
-            or "velocityPlanned" not in actual):
-        return False
-    distance, hours, velocity = (expected.get("distancePlanned"), expected.get("totalTimePlanned"),
-                                 actual["velocityPlanned"])
+def _derived_velocity(distance: Any, hours: Any, velocity: Any) -> bool:
     if not all(type(v) in (int, float) and math.isfinite(cast(float, v)) and cast(float, v) > 0
                for v in (distance, hours, velocity)):
         return False
-    if not math.isclose(cast(float, velocity), cast(float, distance) / (cast(float, hours) * 3600),
-                        rel_tol=1e-9, abs_tol=1e-9):
+    return math.isclose(cast(float, velocity), cast(float, distance) / (cast(float, hours) * 3600),
+                        rel_tol=1e-9, abs_tol=1e-9)
+
+
+def _classic_content_equivalent(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
+    """Allow the observed athlete-side computed velocity only for explicit source null."""
+    if ("velocityPlanned" not in expected or expected["velocityPlanned"] is not None
+            or not _derived_velocity(expected.get("distancePlanned"), expected.get("totalTimePlanned"),
+                                     actual.get("velocityPlanned"))):
         return False
     normalized = {**actual, "velocityPlanned": None}
     return _json(normalized) == _json(expected)
@@ -416,26 +412,62 @@ class TrainingPeaksTransferGateway:
                                      for k in ("firstName", "lastName")).strip()
         self.client._athlete_id = request.athlete_id
 
-    async def _source(self, request: TransferRequest, *, cache_bytes: bool) -> PlanSnapshot:
+    async def _owned_plan(self, request: TransferRequest) -> dict[str, Any]:
         owned = _rows(await self._get("/plans/v1/plans", list), "PLAN_INVENTORY_UNAVAILABLE")
         _need(sum(p.get("planId") == request.source_plan_id for p in owned) == 1, "PLAN_NOT_OWNED")
         plan = await self._get(f"/plans/v1/plans/{request.source_plan_id}")
         _need(plan.get("planId") == request.source_plan_id and plan.get("ownerPersonId") == OWNER_ID,
               "PLAN_IDENTITY_MISMATCH")
+        return plan
+
+    @staticmethod
+    def _plan_window(plan: dict[str, Any]) -> tuple[date, int]:
+        technical_start = _day(plan.get("startDate"))
+        anchor = technical_start - timedelta(days=technical_start.weekday())
+        weeks, days = plan.get("weekCount"), plan.get("dayCount")
+        _need(type(weeks) is int and weeks >= 0 and (days is None or type(days) is int), "PLAN_RANGE_INVALID")
+        span = max(cast(int, weeks) * 7, (days or 0) + (technical_start - anchor).days)
+        _need(0 < span <= MAX_PLAN_DAYS, "PLAN_RANGE_INVALID")
+        return anchor, span
+
+    async def _plan_classic_rows(self, plan_id: int, anchor: date, span: int) -> list[dict[str, Any]]:
+        return _rows(await self._get(
+            f"/plans/v1/plans/{plan_id}/workouts/{anchor}/{anchor + timedelta(days=span)}", list),
+            "CLASSIC_INVENTORY_INVALID")
+
+    async def classic_revision_sources(
+        self, request: TransferRequest, plan_title: str, source_ids: set[str],
+    ) -> dict[str, dict[str, Any]]:
+        await self._authority(request)
+        plan = await self._owned_plan(request)
+        _need(plan.get("title") == plan_title, "SOURCE_TITLE_CHANGED")
+        anchor, span = self._plan_window(plan)
+        sources = {}
+        for row in await self._plan_classic_rows(request.source_plan_id, anchor, span):
+            wid = _identity(row, "workoutId", "planWorkoutId", "id")
+            if wid in source_ids:
+                _need(wid not in sources
+                      and 0 <= (_day(row.get("workoutDay")) - anchor).days < span, "SOURCE_WORKOUT_IDENTITY")
+                sources[wid] = _classic(row, source=True)
+        _need(sources.keys() == source_ids, "SOURCE_WORKOUT_MISSING")
+        return sources
+
+    async def classic_target(self, athlete_id: int, target_id: str) -> dict[str, Any]:
+        row = await self._get(athlete_workout_path(athlete_id, target_id))
+        _need(_identity(row, "workoutId") == target_id and row.get("athleteId") == athlete_id,
+              "TARGET_WORKOUT_IDENTITY")
+        return row
+
+    async def _source(self, request: TransferRequest, *, cache_bytes: bool) -> PlanSnapshot:
+        plan = await self._owned_plan(request)
         _need(not plan.get("hasWeeklyGoals"), "UNSUPPORTED_WEEKLY_GOALS")
         _need(not plan.get("planDescriptionAttachment"), "UNSUPPORTED_PLAN_ATTACHMENT")
         calendar = plan.get("planPersonId")
         _need(type(calendar) is int and calendar > 0 and calendar != request.athlete_id,
               "PLAN_CALENDAR_ID_INVALID")
-        technical_start = _day(plan.get("startDate"))
-        anchor = technical_start - timedelta(days=technical_start.weekday())
-        weeks, days = plan.get("weekCount"), plan.get("dayCount")
-        _need(type(weeks) is int and weeks >= 0 and (days is None or type(days) is int), "PLAN_RANGE_INVALID")
-        span = max(weeks * 7, (days or 0) + (technical_start - anchor).days)
-        _need(0 < span <= MAX_PLAN_DAYS, "PLAN_RANGE_INVALID")
+        anchor, span = self._plan_window(plan)
         end = anchor + timedelta(days=span)
-        classic = _rows(await self._get(
-            f"/plans/v1/plans/{request.source_plan_id}/workouts/{anchor}/{end}", list), "CLASSIC_INVENTORY_INVALID")
+        classic = await self._plan_classic_rows(request.source_plan_id, anchor, span)
         strength = _rows(await self._native(
             "GET", f"/rx/activity/v1/workouts/calendar/{calendar}/{anchor}/{end}"), "STRENGTH_INVENTORY_INVALID")
         notes = _rows(await self._get(
@@ -591,9 +623,7 @@ class TrainingPeaksTransferGateway:
         _need(isinstance(target_id, str) and target_id.isdigit() and int(target_id) > 0,
               "TARGET_ID_INVALID")
         if item.kind == "classic":
-            row = await self._get(f"/fitness/v6/athletes/{request.athlete_id}/workouts/{target_id}")
-            _need(_identity(row, "workoutId") == target_id and row.get("athleteId") == request.athlete_id,
-                  "TARGET_WORKOUT_IDENTITY")
+            row = await self.classic_target(request.athlete_id, target_id)
             return {"kind": "classic", "id": target_id, "date": str(_day(row.get("workoutDay"))),
                     "order": _order(row), "hidden": _hidden(row), "content": _classic(row, source=False)}
         if item.kind == "strength":

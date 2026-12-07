@@ -24,40 +24,13 @@ from tp_mcp.tools.plan_library_batch import (
 from tp_mcp.tools.plan_transfer_core import TransferError, _locked, _persist, _read_journal, _sha
 from tp_mcp.tools.plan_transfer_provider import _day, _need, _rows
 from tp_mcp.tools.plan_workout_writer import put_plan_workout, stable, validate_reviewed_media_delta
+from tp_mcp.tools.workout_revision import BUILDER_FIELDS, merge_revision, projection
 from tp_mcp.tools.workouts import _validate_structured_workout
 
-_METRICS = {"structure", "totalTimePlanned", "distancePlanned", "tssPlanned", "ifPlanned"}
+_METRICS = BUILDER_FIELDS
 _FIELDS = _METRICS | {"title", "description"}
 _DENIED = {"FORBIDDEN_ENDPOINT", "PREMIUM_REQUIRED", "AUTH_INVALID", "AUTH_EXPIRED"}
 _MAX_ITEMS = 25
-
-
-def _projection(row: dict[str, Any], fields: set[str]) -> dict[str, Any]:
-    values = {field: row.get(field) for field in fields}
-    if "structure" in values:
-        values["structure"] = _structure(values["structure"])
-    return values
-
-
-def _fields_to_patch(
-    source: dict[str, Any], target: dict[str, Any], baseline: dict[str, Any],
-) -> tuple[dict[str, Any], list[str]]:
-    """Three-way merge against the explicit prior source, treating Builder and totals as one unit."""
-    changes: dict[str, Any] = {}
-    conflicts: list[str] = []
-    for group in ({"title"}, {"description"}, _METRICS):
-        if not group <= baseline.keys():
-            continue
-        old = _projection(baseline, group)
-        local = _projection(target, group)
-        new = _projection(source, group)
-        if old == new or local == new:
-            continue
-        if local != old:
-            conflicts.extend(sorted(field for field in group if local[field] != old[field]))
-            continue
-        changes.update({field: new[field] for field in group if new[field] != old[field]})
-    return changes, conflicts
 
 
 def _check_prescription(row: dict[str, Any]) -> None:
@@ -92,7 +65,7 @@ async def _sources(client: TPClient, items: list[dict[str, Any]]) -> list[dict[s
     for item in items:
         raw = await _library_template(client, library_ids, libs, item["library_id"], item["item_id"],
                                       item["expected_source_title"])
-        source = {**_projection(raw, _FIELDS), "title": raw["itemName"], "workoutTypeValueId": raw.get("workoutTypeId")}
+        source = {**projection(raw, _FIELDS), "title": raw["itemName"], "workoutTypeValueId": raw.get("workoutTypeId")}
         _check_prescription(source)
         sources.append(source)
     return sources
@@ -148,7 +121,7 @@ async def _prepare(
               and target.get("workoutTypeValueId") == source["workoutTypeValueId"],
               "TARGET_IDENTITY_MISMATCH")
         _check_prescription(target)
-        changes, conflicts = _fields_to_patch(source, target, item["baseline"])
+        changes, conflicts, _ = merge_revision(source, target, item["baseline"])
         if changes.keys() & _METRICS:
             _check_prescription({**target, **changes})
         validate_reviewed_media_delta(target, changes, surface="training-plan:library-revision")
