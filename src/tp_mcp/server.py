@@ -147,6 +147,7 @@ from tp_mcp.tools import (
     tp_validate_structure,
 )
 from tp_mcp.tools.events import EVENT_TYPES
+from tp_mcp.tools.plan_athlete_revision import tp_revise_transferred_classic_workouts
 from tp_mcp.tools.plan_library_revision import tp_revise_training_plan_library_workouts
 from tp_mcp.tools.workouts import SPORT_TYPE_MAP
 
@@ -2251,6 +2252,32 @@ TOOLS.append(Tool(
     },
 ))
 
+TOOLS.append(Tool(
+    name="tp_revise_transferred_classic_workouts",
+    description=(
+        "Preview or apply revised plan prescriptions to selected classic structured workouts already copied "
+        "into an athlete calendar. Requires the original verified transfer receipt and exact source workout IDs. "
+        "Keeps calendar IDs, local edits, date, visibility and attachments. Completed, locked or untraceable "
+        "copies are skipped. Execute only with the preview digest. No copies, moves or deletions."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "plan_id": {"type": "integer", "minimum": 1},
+            "expected_plan_title": {"type": "string", "minLength": 1},
+            "athlete_id": {"type": "integer", "minimum": 1},
+            "transfer_request_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                                    "description": "Original completed plan transfer's request_id."},
+            "source_workout_ids": {"type": "array", "minItems": 1, "maxItems": 25, "uniqueItems": True,
+                                   "items": {"type": "integer", "minimum": 1}},
+            "execute": {"type": "boolean", "default": False},
+            "expected_preview_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        },
+        "required": ["plan_id", "expected_plan_title", "athlete_id", "transfer_request_id", "source_workout_ids"],
+        "additionalProperties": False,
+    },
+))
+
 # ---------------------------------------------------------------------------
 # Coach account support: inject 'athlete' parameter into all applicable tools
 # ---------------------------------------------------------------------------
@@ -2262,6 +2289,7 @@ _ATHLETE_EXEMPT_TOOLS = {
     "tp_attach_native_note_pdf",
     "tp_copy_training_plan_to_athlete",
     "tp_revise_training_plan_library_workouts",
+    "tp_revise_transferred_classic_workouts",
     # Coach-scoped — enumerates methods under the caller's own user, not an athlete.
     "tp_get_zone_methods",
     # Strength exercise catalogue is scoped to the authenticated account.
@@ -2329,6 +2357,7 @@ _DESTRUCTIVE_TOOLS = {
     "tp_remove_athletes_from_group",
     "tp_rename_group",
     "tp_revise_training_plan_library_workouts",
+    "tp_revise_transferred_classic_workouts",
     "tp_set_workout_note",
     "tp_update_equipment",
     "tp_update_event",
@@ -2829,6 +2858,14 @@ async def _h_copy_training_plan_to_athlete(args):
         visible_through=args.get("visible_through"),
         expected_source_digest=args.get("expected_source_digest"),
         execute=args.get("execute", False),
+    )
+
+@_handler("tp_revise_transferred_classic_workouts")
+async def _h_revise_transferred_classic_workouts(args):
+    return await tp_revise_transferred_classic_workouts(
+        plan_id=args["plan_id"], expected_plan_title=args["expected_plan_title"], athlete_id=args["athlete_id"],
+        transfer_request_id=args["transfer_request_id"], source_workout_ids=args["source_workout_ids"],
+        execute=args.get("execute", False), expected_preview_digest=args.get("expected_preview_digest"),
     )
 
 # --- Athlete Settings ---
