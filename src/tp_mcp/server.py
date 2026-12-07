@@ -147,6 +147,7 @@ from tp_mcp.tools import (
     tp_validate_structure,
 )
 from tp_mcp.tools.events import EVENT_TYPES
+from tp_mcp.tools.plan_library_revision import tp_revise_training_plan_library_workouts
 from tp_mcp.tools.workouts import SPORT_TYPE_MAP
 
 # Configure logging to stderr (stdout is used for MCP protocol)
@@ -877,6 +878,49 @@ TOOLS = [
                                                  "expected_title"]}},
             },
             "required": ["plan_id", "items"],
+        },
+    ),
+    Tool(
+        name="tp_revise_training_plan_library_workouts",
+        description=("Review and apply current Workout Library values to explicitly selected classic structured "
+                     "workouts in an owned private Training Plan, preserving IDs and local edits. Supply verified "
+                     "values from the prior template revision in baseline. Only fields in baseline are eligible; "
+                     "unverifiable prior values must be omitted. Preview first, then use its exact digest. "
+                     "No calendar athlete or library writes."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer", "minimum": 1},
+                "expected_plan_title": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_preview_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "items": {"type": "array", "minItems": 1, "maxItems": 25, "items": {
+                    "type": "object",
+                    "properties": {
+                        "workout_id": {"type": "integer", "minimum": 1},
+                        "workout_date": {"type": "string", "format": "date",
+                                         "description": "Exact provider date from the plan workout reader."},
+                        "expected_workout_title": {"type": "string"},
+                        "library_id": {"type": "integer", "minimum": 1},
+                        "item_id": {"type": "integer", "minimum": 1},
+                        "expected_source_title": {"type": "string"},
+                        "baseline": {"type": "object", "additionalProperties": False, "properties": {
+                            "title": {"type": "string"},
+                            "description": {"type": ["string", "null"]},
+                            "structure": {"type": "object"},
+                            "totalTimePlanned": {"type": "number", "description": "Planned duration in hours."},
+                            "distancePlanned": {"type": ["number", "null"], "description": "Planned meters."},
+                            "tssPlanned": {"type": ["number", "null"]},
+                            "ifPlanned": {"type": ["number", "null"]},
+                        }, "description": "For Builder changes provide all five planned structure and metric fields."},
+                    },
+                    "required": ["workout_id", "workout_date", "expected_workout_title", "library_id", "item_id",
+                                 "expected_source_title", "baseline"],
+                    "additionalProperties": False,
+                }},
+            },
+            "required": ["plan_id", "expected_plan_title", "items"],
+            "additionalProperties": False,
         },
     ),
     Tool(
@@ -2217,6 +2261,7 @@ _ATHLETE_EXEMPT_TOOLS = {
     "tp_publish_public_asset",
     "tp_attach_native_note_pdf",
     "tp_copy_training_plan_to_athlete",
+    "tp_revise_training_plan_library_workouts",
     # Coach-scoped — enumerates methods under the caller's own user, not an athlete.
     "tp_get_zone_methods",
     # Strength exercise catalogue is scoped to the authenticated account.
@@ -2283,6 +2328,7 @@ _DESTRUCTIVE_TOOLS = {
     "tp_delete_workout_file",
     "tp_remove_athletes_from_group",
     "tp_rename_group",
+    "tp_revise_training_plan_library_workouts",
     "tp_set_workout_note",
     "tp_update_equipment",
     "tp_update_event",
@@ -2755,6 +2801,15 @@ async def _h_get_training_plan(args): return await tp_get_training_plan(plan_id=
 @_handler("tp_get_training_plan_notes")
 async def _h_get_training_plan_notes(args):
     return await tp_get_training_plan_notes(plan_id=args["plan_id"])
+
+@_handler("tp_revise_training_plan_library_workouts")
+async def _h_revise_training_plan_library_workouts(args):
+    return await tp_revise_training_plan_library_workouts(
+        plan_id=args["plan_id"], expected_plan_title=args["expected_plan_title"],
+        items=args["items"], dry_run=args.get("dry_run", True),
+        expected_preview_digest=args.get("expected_preview_digest"),
+    )
+
 
 @_handler("tp_get_training_plan_workouts")
 async def _h_get_training_plan_workouts(args):
