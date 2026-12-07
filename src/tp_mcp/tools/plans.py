@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from tp_mcp.client import TPClient
 from tp_mcp.tools._validation import format_validation_error
+from tp_mcp.tools.plan_library_batch import apply_library_batch
 from tp_mcp.tools.plan_transfer_core import TransferError
 from tp_mcp.tools.plan_transfer_provider import (
     MAX_PLAN_DAYS,
@@ -865,13 +866,16 @@ async def tp_add_training_plan_library_workout(
 
 async def tp_batch_add_training_plan_library_workouts(
     plan_id: int, items: list[dict[str, Any]], dry_run: bool = True,
+    expected_plan_title: str | None = None, expected_preview_digest: str | None = None,
 ) -> dict[str, Any]:
-    """Guarded batch of MASTER templates into EXACT private assembly lab 684602.
+    """Insert a reviewed library batch into a selected owned private plan.
 
-    Inputs are week (1..24), day (0=Monday..6=Sunday), and exact template
-    identity. Does not change any real athlete, priced plan, or MASTER item.
-    No retry of ambiguous POST: inspect readback and re-run only after audit.
+    The legacy Intermediate procedure remains callable with its original schema.
     """
+    if expected_plan_title is not None or expected_preview_digest is not None:
+        if expected_plan_title is None:
+            return _err("VALIDATION_ERROR", "Specify the exact destination plan title.")
+        return await apply_library_batch(plan_id, expected_plan_title, items, dry_run, expected_preview_digest)
     assembly_id = 684602
     assembly_title = "[MCP TEST] IRONMAN Intermediate Assembly 24W"
     master_libraries = {3891872: (1, "IRONMAN | SWIM |"),
