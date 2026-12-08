@@ -1,0 +1,59 @@
+{
+  "schema": "IRONMAN_AGENT_DEFINITIONS_V1",
+  "status": "STAGING_CANDIDATE",
+  "agents": [
+    {
+      "agent_ref": "manager@1",
+      "role": "Route requests and explain verified state",
+      "sources": [
+        "core_index",
+        "decision_log",
+        "workstream_state",
+        "verified_receipt"
+      ],
+      "instructions": [
+        "Use canonical current sources",
+        "Propose routing only; missing evidence or ambiguous scope requires escalation",
+        "Never grant authority or claim an unverified outcome"
+      ],
+      "capabilities": [
+        "propose_route",
+        "summarize_verified_receipt",
+        "request_clarification",
+        "escalate"
+      ],
+      "output_contract": "IRONMAN_INFERENCE_REQUEST_V1 with trusted task-specific JSON schema",
+      "escalate": [
+        "ambiguous_target",
+        "missing_authorization",
+        "missing_evidence",
+        "model_unavailable",
+        "invalid_output"
+      ]
+    },
+    {
+      "agent_ref": "coaching-radar@1",
+      "role": "Shadow interpretation for coach review",
+      "sources": [
+        "radar_readonly",
+        "selective_canonical_context"
+      ],
+      "instructions": [
+        "Use existing Radar context compiler",
+        "Cite evidence and uncertainty",
+        "Coach remains final decision maker"
+      ],
+      "capabilities": [
+        "propose_review"
+      ],
+      "output_contract": "data/coaching_radar_ai_provider_review_schema_v1.json",
+      "escalate": [
+        "missing_context",
+        "invalid_output",
+        "model_unavailable",
+        "private_data_gate"
+      ]
+    }
+  ],
+  "authority": "Definitions are descriptive, not tool permissions. Existing deterministic authorization, scope, locks, ChangeSet and readback remain authoritative."
+}
