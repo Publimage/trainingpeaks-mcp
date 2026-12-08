@@ -122,6 +122,10 @@ def freeze_request(request: InferenceRequest) -> bytes:
         raise ValueError("OBJECT_SCHEMA_REQUIRED")
     _reject_refs(schema)
     Draft202012Validator.check_schema(schema)
+    # Reject malformed evidence before durable admission, not after a model call.
+    _manager_evidence(InferenceRequest(
+        frozen["request_id"], frozen["agent_ref"], frozen["classification"], frozen["payload"], schema,
+    ))
     return raw
 
 
@@ -180,7 +184,6 @@ def propose(request: InferenceRequest, adapter: InferenceAdapter) -> InferenceRe
         return InferenceResult("BLOCKED_POLICY", "SYNTHETIC_ONLY")
     try:
         raw = freeze_request(request)
-        _manager_evidence(restore_request(raw))
     except (ValueError, TypeError, SchemaError, RecursionError):
         return InferenceResult("BLOCKED_POLICY", "INVALID_REQUEST")
     digest = hashlib.sha256(raw).hexdigest()

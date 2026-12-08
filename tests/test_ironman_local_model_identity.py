@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from scripts.ironman_jobs.ironman_model_inference import (
-    LocalOllamaAdapter, ModelIdentityRejected, prepare_agent_request, propose,
+    LocalOllamaAdapter, freeze_request, prepare_agent_request, propose,
 )
 from test_ironman_model_inference import Fake, request
 
@@ -91,6 +91,8 @@ def test_manager_receipt_hint_and_evidence_refs_bound_to_supplied_context(refs, 
 def test_malformed_evidence_stops_before_adapter():
     req = prepare_agent_request(data_dir=Path("data"), request_id="fixture-evidence", agent_ref="manager@1",
         classification="SYNTHETIC", context={"request": "Read the fixture", "evidence": [{"ref": "x"}]})
+    with pytest.raises(ValueError, match="MANAGER_EVIDENCE_INVALID"):
+        freeze_request(req)
     adapter = Fake(b'{}')
     assert propose(req, adapter).status == "BLOCKED_POLICY"
     assert adapter.calls == 0

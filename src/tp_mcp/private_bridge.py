@@ -52,8 +52,7 @@ def _load_config(path: Path | None = None) -> dict[str, Any] | None:
     config_path = path or Path(os.environ.get("IRONMAN_PRIVATE_BRIDGE_CONFIG", str(DEFAULT_CONFIG)))
     if not config_path.exists():
         return None
-    from scripts.ironman_jobs.ironman_authorization import read_host_file
-    from scripts.ironman_jobs.ironman_authorization import _json
+    from scripts.ironman_jobs.ironman_authorization import _json, read_host_file
 
     raw = _json(read_host_file(config_path, 65536))
     if type(raw) is not dict:

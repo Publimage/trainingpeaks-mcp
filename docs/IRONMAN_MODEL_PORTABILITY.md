@@ -233,3 +233,24 @@ private restore and reconcile newer provider/authority events before
 readmission. Provider snapshots alone are not a full application restore.
 The approved host maintenance access and independent release review remain
 required for any actual service reconfiguration or migration.
+
+
+Do not hot-rotate the receipt directories while a bridge writer is admitted:
+the writer reads configuration at startup, readers use the protected file.
+Quiesce, verify the existing receipts/permissions, stage the new profile and
+restart only in an authorized maintenance window. Read back the same historical
+receipt digests on the relocated instance before admitting any new writes.
+
+### Required live evidence (read-only before a release)
+
+- Exact installed service/source revisions and interpreter/dependency versions
+  on the existing hosts; no checkout, reload, installation or deployment.
+- Selected local model inventory and daemon version, independently verified
+  outbound isolation, current available memory and CPU headroom. The installed
+  model digest and frozen benchmark manifest hash must be checked without
+  copying private benchmark inputs or credentials into the repository.
+- Current Prefect and application backup coverage, integrity, exact receipt
+  and authority/ledger histories and reconciliation of any uncertain work.
+- Separate approval and independent code/security review of the pinned release;
+  no changes to V2 or its rollout. Only then a bounded synthetic canary using
+  the reviewed local runtime, followed by quality and resource measurements.
