@@ -109,9 +109,10 @@ def owned_advisory_runner(
 
 def configured_advisory_runner(path: Path, *, principal: Principal, configuration: dict):
     """No client-selected adapter, model, credentials, or fallback."""
-    require(type(configuration) is dict and set(configuration) == {"endpoint", "model", "timeout_seconds"}
+    require(type(configuration) is dict and set(configuration) == {"endpoint", "model", "timeout_seconds", "expected_model_sha256"}
             and type(configuration["endpoint"]) is str and type(configuration["model"]) is str
-            and type(configuration["timeout_seconds"]) in (int, float),
+            and type(configuration["timeout_seconds"]) in (int, float)
+            and type(configuration["expected_model_sha256"]) is str,
             "ADVISORY_WORKER_CONFIGURATION_INVALID")
     adapter = LocalOllamaAdapter(**configuration)
-    return owned_advisory_runner(path, principal=principal, adapter=adapter, model_ref=configuration["model"])
+    return owned_advisory_runner(path, principal=principal, adapter=adapter, model_ref=adapter.model_ref)

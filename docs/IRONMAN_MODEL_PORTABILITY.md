@@ -120,7 +120,8 @@ restore succeed. Historical receipt and provider gates remain independent.
 
 The existing tp_ironman_request accepts advisory_resume only with an explicitly
 enabled host binding; the existing worker also requires its protected optional
-advisory configuration (endpoint, model, timeout_seconds). Both default off.
+advisory configuration (endpoint, model, timeout_seconds, expected_model_sha256).
+Both default off.
 The only manifest fields are schema IRONMAN_ADVISORY_RESUME_V1, request_key,
 request_id, request_sha256; requested_targets must be empty. No context or model
 selection comes from the client. A trusted host prepares a synthetic fixture
@@ -162,8 +163,38 @@ aggregate report. An independently authorized operator must review qualitative
 outputs and measure RAM, concurrency and real costs on representative hardware.
 A local model can be explicitly compared using the existing adapter:
 
-    python -m scripts.ironman_jobs.ironman_manager_benchmark --data-dir data --endpoint http://127.0.0.1:11434/api/chat --model <installed-local-model>
+    python -m scripts.ironman_jobs.ironman_manager_benchmark --data-dir data --endpoint http://127.0.0.1:11434/api/chat --model <installed-local-model> --preflight-only
+    python -m scripts.ironman_jobs.ironman_manager_benchmark --data-dir data --endpoint http://127.0.0.1:11434/api/chat --model <installed-local-model> --model-sha256 <reviewed-installed-digest>
 
 This is a future authorized host-local command, not a deployment step. Do not
 download or start a model service automatically. Do not substitute this synthetic
 suite for the private frozen Radar benchmark, and do not send real data.
+
+
+## Local model identity and evidence binding
+
+The preflight is strictly GET /api/version and GET /api/tags on the configured
+literal loopback daemon. It reports only the selected installed model, digest,
+on-disk size, daemon version and explicit egress_verified=false. No inference,
+download, installation, service change or remote model discovery occurs.
+The Ollama API documents these endpoints and the model digest:
+https://github.com/ollama/ollama/blob/main/docs/api.md .
+A reviewed exact SHA-256 pin is required for any chat call, both in the worker's
+protected advisory config and the benchmark CLI. Missing installed model or
+unavailable transport leaves the request waiting; ambiguous inventory, remote
+alias or digest drift rejects the operation without fallback. Each successful
+inference checks the selected inventory before and after the call and validates
+the response model name. The durable attempt records ollama:sha256:<digest>,
+not a mutable tag alone. The total request budget includes the inventory calls;
+the underlying per-I/O timeout still applies. These checks are not a signed
+attestation of weights or proof of offline execution. Host firewall/namespace,
+daemon configuration and outbound isolation must be independently verified
+before real data or a live benchmark. Do not pull models or enable cloud.
+The existing Manager proposal validator now rejects unknown or duplicate
+evidence references and read_receipt targets not present in the cited context.
+The context must be provided by trusted host code; this is reference binding,
+not proof of the truth of a free-text statement. Inference still cannot execute.
+The benchmark includes a hash of each validated proposal; the optional
+--include-synthetic-proposals flag makes those synthetic outputs available
+for qualitative review. Keep that output in a private location. Real data,
+peak RAM, concurrency, cost and qualitative scores remain separate gates.

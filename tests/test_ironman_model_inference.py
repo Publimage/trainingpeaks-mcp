@@ -109,6 +109,11 @@ def test_reject_nonliteral_or_unsafe_endpoint(endpoint):
 
 def test_local_adapter_wire_contract(monkeypatch):
     def handler(req):
+        if req.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.0.0-fixture"})
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "fixture:latest", "model": "fixture:latest",
+                "digest": "a" * 64, "size": 1}]})
         assert str(req.url) == "http://127.0.0.1:11434/api/chat"
         body = json.loads(req.content)
         assert body["stream"] is False
@@ -116,7 +121,7 @@ def test_local_adapter_wire_contract(monkeypatch):
         assert "tools" not in body
         assert body["model"] == "fixture"
         return httpx.Response(200, json={
-            "done": True, "done_reason": "stop",
+            "model": "fixture", "done": True, "done_reason": "stop",
             "message": {"role": "assistant", "content": '{"action":"route"}'},
         })
 
@@ -128,7 +133,7 @@ def test_local_adapter_wire_contract(monkeypatch):
         return real_client(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(httpx, "Client", client)
-    result = propose(request(), LocalOllamaAdapter("http://127.0.0.1:11434/api/chat", "fixture"))
+    result = propose(request(), LocalOllamaAdapter("http://127.0.0.1:11434/api/chat", "fixture", expected_model_sha256="a" * 64))
     assert result.status == "PROPOSAL_READY"
 
 
@@ -199,7 +204,7 @@ def test_local_runtime_unavailable_has_no_fallback(monkeypatch):
         httpx, "Client",
         lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
     )
-    result = propose(request(), LocalOllamaAdapter("http://127.0.0.1:11434/api/chat", "fixture"))
+    result = propose(request(), LocalOllamaAdapter("http://127.0.0.1:11434/api/chat", "fixture", expected_model_sha256="a" * 64))
     assert result.status == "WAITING_MODEL"
     assert result.proposal is None
 

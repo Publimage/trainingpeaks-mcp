@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -26,6 +28,10 @@ class ModelUnavailable(Exception):
 
 class InvalidModelOutput(Exception):
     """The model did not return a valid proposal."""
+
+
+class ModelIdentityRejected(ValueError):
+    """The local inventory, pin or model response cannot establish identity."""
 
 
 def _canonical(value: Any) -> bytes:
@@ -132,12 +138,39 @@ def restore_request(raw: bytes) -> InferenceRequest:
     return request
 
 
+def _manager_evidence(request: InferenceRequest) -> set[str] | None:
+    # Applies to the versioned Manager contract, not arbitrary synthetic schemas
+    # or the historical Radar review protocol.
+    agent = request.payload.get("agent")
+    if request.agent_ref != "manager@1" or type(agent) is not dict or agent.get("agent_ref") != "manager@1":
+        return None
+    context = request.payload.get("context")
+    if type(context) is not dict or type(context.get("evidence", [])) is not list:
+        raise ValueError("MANAGER_EVIDENCE_INVALID")
+    refs: set[str] = set()
+    for entry in context.get("evidence", []):
+        if (type(entry) is not dict or set(entry) != {"ref", "statement"}
+                or any(type(entry[k]) is not str or not entry[k].strip() for k in entry)
+                or entry["ref"] in refs):
+            raise ValueError("MANAGER_EVIDENCE_INVALID")
+        refs.add(entry["ref"])
+    return refs
+
+
 def validate_proposal(raw_request: bytes, raw_response: bytes) -> dict[str, Any]:
-    """Validate response against the frozen schema, never an adapter-mutated copy."""
+    """Validate against the frozen schema and the supplied evidence references."""
     proposal = _object(raw_response)
-    validator = Draft202012Validator(restore_request(raw_request).output_schema)
+    request = restore_request(raw_request)
+    validator = Draft202012Validator(request.output_schema)
     if not validator.is_valid(proposal):
         raise InvalidModelOutput("OUTPUT_SCHEMA_INVALID")
+    allowed = _manager_evidence(request)
+    if allowed is not None:
+        refs = proposal.get("evidence_refs", [])
+        if (type(refs) is not list or any(type(ref) is not str or ref not in allowed for ref in refs)
+                or len(set(refs)) != len(refs)
+                or (proposal.get("action") == "read_receipt" and proposal.get("target_hint") not in refs)):
+            raise InvalidModelOutput("MANAGER_EVIDENCE_UNBOUND")
     return proposal
 
 
@@ -147,6 +180,7 @@ def propose(request: InferenceRequest, adapter: InferenceAdapter) -> InferenceRe
         return InferenceResult("BLOCKED_POLICY", "SYNTHETIC_ONLY")
     try:
         raw = freeze_request(request)
+        _manager_evidence(restore_request(raw))
     except (ValueError, TypeError, SchemaError, RecursionError):
         return InferenceResult("BLOCKED_POLICY", "INVALID_REQUEST")
     digest = hashlib.sha256(raw).hexdigest()
@@ -156,6 +190,8 @@ def propose(request: InferenceRequest, adapter: InferenceAdapter) -> InferenceRe
         proposal = validate_proposal(raw, response)
     except ModelUnavailable:
         return InferenceResult("WAITING_MODEL", "MODEL_UNAVAILABLE", digest)
+    except ModelIdentityRejected:
+        return InferenceResult("BLOCKED_POLICY", "INVALID_REQUEST", digest)
     except (InvalidModelOutput, ValueError, TypeError, RecursionError):
         return InferenceResult("INVALID_OUTPUT", "OUTPUT_REJECTED", digest)
     return InferenceResult("PROPOSAL_READY", "ADVISORY_ONLY", digest, proposal)
@@ -201,34 +237,135 @@ def prepare_agent_request(
     return InferenceRequest(request_id, agent_ref, classification, payload, schema)
 
 
+MODEL_SHA256 = re.compile(r"[a-f0-9]{64}")
+LOCAL_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?::[A-Za-z0-9][A-Za-z0-9_.-]*)?")
+
+
+def _model_name(name: object) -> str:
+    if (type(name) is not str or len(name) > 120 or LOCAL_MODEL_NAME.fullmatch(name) is None
+            or name.lower().endswith(("-cloud", ":cloud"))):
+        raise ValueError("MODEL_CONFIGURATION_INVALID")
+    return name if ":" in name else name + ":latest"
+
+
 @dataclass(frozen=True)
 class LocalOllamaAdapter:
-    """Explicit loopback-only Ollama adapter; no discovery or implicit fallback."""
+    """Loopback-only adapter with a pinned, installed model; no pull or fallback.
+
+    Inventory is an assertion by the configured daemon, not cryptographic
+    attestation of the weights or proof of host egress isolation.
+    """
 
     endpoint: str
     model: str
     timeout_seconds: float = 30.0
+    expected_model_sha256: str | None = None
 
     def __post_init__(self) -> None:
-        url = urlsplit(self.endpoint)
         try:
+            url = urlsplit(self.endpoint)
             loopback = ipaddress.ip_address(url.hostname or "").is_loopback
             port = url.port
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             raise ValueError("LOCAL_ENDPOINT_REQUIRED") from exc
         if (
             url.scheme not in {"http", "https"} or not loopback or not port
             or url.username is not None or url.password is not None
             or url.path != "/api/chat" or url.query or url.fragment
+            or self.endpoint != f"{url.scheme}://{url.netloc}/api/chat"
         ):
             raise ValueError("LOCAL_ENDPOINT_REQUIRED")
-        if (
-            not self.model.strip() or "/" in self.model or self.model.lower().endswith(("-cloud", ":cloud"))
-            or not 0 < self.timeout_seconds <= 120
-        ):
+        _model_name(self.model)
+        if (type(self.timeout_seconds) not in (int, float)
+                or not 0 < self.timeout_seconds <= 120
+                or (self.expected_model_sha256 is not None and
+                    (type(self.expected_model_sha256) is not str
+                     or MODEL_SHA256.fullmatch(self.expected_model_sha256) is None))):
             raise ValueError("MODEL_CONFIGURATION_INVALID")
 
+    @property
+    def model_ref(self) -> str:
+        if self.expected_model_sha256 is None:
+            raise ModelIdentityRejected("LOCAL_MODEL_PIN_REQUIRED")
+        return "ollama:sha256:" + self.expected_model_sha256
+
+    def _json_request(self, client, method: str, path: str, deadline: float, body=None) -> dict:
+        if (method, path) not in {("GET", "/api/version"), ("GET", "/api/tags"), ("POST", "/api/chat")}:
+            raise ModelIdentityRejected("LOCAL_MODEL_ROUTE_FORBIDDEN")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ModelUnavailable("LOCAL_MODEL_DEADLINE")
+        origin = self.endpoint.removesuffix("/api/chat")
+        try:
+            with client.stream(method, origin + path, json=body, timeout=remaining) as response:
+                response.raise_for_status()
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise ModelUnavailable("LOCAL_MODEL_DEADLINE")
+                    raw.extend(chunk)
+                    if len(raw) > MAX_JSON_BYTES:
+                        raise InvalidModelOutput("OUTPUT_TOO_LARGE")
+            if time.monotonic() > deadline:
+                raise ModelUnavailable("LOCAL_MODEL_DEADLINE")
+            return _object(bytes(raw))
+        except httpx.HTTPError as exc:
+            raise ModelUnavailable("LOCAL_MODEL_UNAVAILABLE") from exc
+
+    def _inspect(self, client, deadline: float) -> dict[str, Any]:
+        try:
+            version = self._json_request(client, "GET", "/api/version", deadline).get("version")
+            rows = self._json_request(client, "GET", "/api/tags", deadline).get("models")
+            if (type(version) is not str or re.fullmatch(r"[A-Za-z0-9_.+-]{1,80}", version) is None
+                    or type(rows) is not list):
+                raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_INVALID")
+            expected = _model_name(self.model)
+            matches = []
+            for row in rows:
+                if type(row) is not dict:
+                    raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_INVALID")
+                # Ignore unrelated installed models (including unsupported names).
+                names = [row[k] for k in ("name", "model") if k in row]
+                normalized = []
+                for name in names:
+                    try:
+                        normalized.append(_model_name(name))
+                    except ValueError:
+                        normalized.append(None)
+                if expected in normalized:
+                    if any(name != expected for name in normalized):
+                        raise ModelIdentityRejected("LOCAL_MODEL_IDENTITY_MISMATCH")
+                    matches.append(row)
+            if not matches:
+                raise ModelUnavailable("LOCAL_MODEL_NOT_INSTALLED")
+            if len(matches) != 1:
+                raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_AMBIGUOUS")
+            row = matches[0]
+            digest = row.get("digest")
+            size = row.get("size")
+            if (type(digest) is not str or MODEL_SHA256.fullmatch(digest) is None
+                    or type(size) is not int or size <= 0
+                    or any(row.get(k) not in (None, "") for k in ("remote_model", "remote_host"))
+                    or (self.expected_model_sha256 is not None and digest != self.expected_model_sha256)):
+                raise ModelIdentityRejected("LOCAL_MODEL_IDENTITY_MISMATCH")
+            return {"model": expected, "model_sha256": digest, "installed_bytes": size,
+                    "daemon_version": version, "inventory_only": True, "egress_verified": False}
+        except (InvalidModelOutput, TypeError, RecursionError) as exc:
+            raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_INVALID") from exc
+        except ValueError as exc:
+            if isinstance(exc, ModelIdentityRejected):
+                raise
+            raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_INVALID") from exc
+
+    def inspect(self) -> dict[str, Any]:
+        """Read only version and installed inventory; never call chat/pull/show."""
+        deadline = time.monotonic() + self.timeout_seconds
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds) as client:
+            return self._inspect(client, deadline)
+
     def complete(self, *, payload: bytes, output_schema: dict[str, Any]) -> bytes:
+        # The pin is mandatory even if a direct caller skips the benchmark CLI.
+        _ = self.model_ref
         body = {
             "model": self.model,
             "stream": False,
@@ -238,29 +375,23 @@ class LocalOllamaAdapter:
                 {"role": "user", "content": payload.decode("utf-8")},
             ],
         }
-        try:
-            with httpx.Client(
-                trust_env=False, follow_redirects=False, timeout=self.timeout_seconds
-            ) as client, client.stream("POST", self.endpoint, json=body) as response:
-                response.raise_for_status()
-                raw = bytearray()
-                for chunk in response.iter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > MAX_JSON_BYTES:
-                        raise InvalidModelOutput("OUTPUT_TOO_LARGE")
-        except httpx.HTTPError as exc:
-            raise ModelUnavailable("LOCAL_MODEL_UNAVAILABLE") from exc
-        try:
-            envelope = _object(bytes(raw))
-            msg = envelope.get("message")
-            if (
-                envelope.get("done") is not True
-                or envelope.get("done_reason", "stop") != "stop"
-                or type(msg) is not dict or msg.get("role") != "assistant"
-                or msg.get("tool_calls") not in (None, [])
-                or not isinstance(msg.get("content"), str)
-            ):
-                raise ValueError("MODEL_ENVELOPE_INVALID")
-            return msg["content"].encode("utf-8")
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise InvalidModelOutput("MODEL_ENVELOPE_INVALID") from exc
+        deadline = time.monotonic() + self.timeout_seconds
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=self.timeout_seconds) as client:
+            before = self._inspect(client, deadline)
+            try:
+                envelope = self._json_request(client, "POST", "/api/chat", deadline, body)
+                msg = envelope.get("message")
+                if (_model_name(envelope.get("model")) != before["model"]
+                        or envelope.get("done") is not True
+                        or envelope.get("done_reason", "stop") != "stop"
+                        or type(msg) is not dict or msg.get("role") != "assistant"
+                        or msg.get("tool_calls") not in (None, [])
+                        or not isinstance(msg.get("content"), str)):
+                    raise InvalidModelOutput("MODEL_ENVELOPE_INVALID")
+                if self._inspect(client, deadline) != before:
+                    raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_CHANGED")
+                return msg["content"].encode("utf-8")
+            except ModelIdentityRejected:
+                raise
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise InvalidModelOutput("MODEL_ENVELOPE_INVALID") from exc

@@ -233,13 +233,29 @@ async def test_advisory_same_worker_same_identity_and_recovery_without_provider_
                 "questions": ["Which synthetic target?"]}
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/version":
+                value = {"version": "0.0.0-fixture"}
+            elif self.path == "/api/tags":
+                value = {"models": [{"name": "fixture-local:latest", "model": "fixture-local:latest",
+                                     "digest": "a" * 64, "size": 1}]}
+            else:
+                self.send_error(404)
+                return
+            body = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             calls.append((self.path, json.loads(raw)))
             if not available.is_set():
                 self.send_error(503)
                 return
-            body = json.dumps({"done": True, "done_reason": "stop",
+            body = json.dumps({"model": "fixture-local", "done": True, "done_reason": "stop",
                                "message": {"role": "assistant", "content": json.dumps(proposal)}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -257,7 +273,7 @@ async def test_advisory_same_worker_same_identity_and_recovery_without_provider_
     try:
         lab = await start_process_lab(tmp_path, advisory={
             "endpoint": f"http://127.0.0.1:{endpoint.server_port}/api/chat",
-            "model": "fixture-local", "timeout_seconds": 10,
+            "model": "fixture-local", "timeout_seconds": 10, "expected_model_sha256": "a" * 64,
         })
         store = DraftStore(lab.home / "drafts.sqlite3")
         try:
@@ -308,6 +324,7 @@ async def test_advisory_same_worker_same_identity_and_recovery_without_provider_
             done = await call(client, selector)
             assert done["request_state"] == "PROPOSAL_READY" and done["attempt"] == 2, done
             assert done["proposal"] == proposal and done["request_sha256"] == selector["request_sha256"]
+            assert done["model_ref"] == "ollama:sha256:" + "a" * 64
             assert len(calls) == 2
             replay = await call(client, selector)
             assert replay["request_state"] == "PROPOSAL_READY" and replay["reused"]

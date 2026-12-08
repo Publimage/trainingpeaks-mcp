@@ -44,7 +44,7 @@ class FixtureAdapter:
 
 
 @pytest.mark.parametrize("fault,status", [(None, "PROPOSAL_READY"), ("unavailable", "WAITING_MODEL"),
-    ("malformed", "INVALID_OUTPUT"), ("false-evidence", "PROPOSAL_READY"), ("side-effect", "INVALID_OUTPUT"),
+    ("malformed", "INVALID_OUTPUT"), ("false-evidence", "INVALID_OUTPUT"), ("side-effect", "INVALID_OUTPUT"),
     ("adapter-error", "ADAPTER_ERROR")])
 def test_versioned_benchmark_labels_and_failures(fault, status):
     digest, cases = load_cases(DATA)
@@ -56,3 +56,15 @@ def test_versioned_benchmark_labels_and_failures(fault, status):
     assert all(row["status"] == status and row["human_review_required"] for row in report["cases"])
     assert report["provider_writes"] == 0 and not report["execution_authorized"]
     assert report["actual_cost"] is None and report["peak_ram_bytes"] is None
+
+
+def test_proposal_capture_is_explicit_and_synthetic():
+    _, cases = load_cases(DATA)
+    normal = run_manager_benchmark(DATA, FixtureAdapter(cases), model_ref="fixture-local")
+    review = run_manager_benchmark(DATA, FixtureAdapter(cases), model_ref="fixture-local",
+                                   include_synthetic_proposals=True)
+    assert all("synthetic_proposal" not in row for row in normal["cases"])
+    for row, with_proposal in zip(normal["cases"], review["cases"]):
+        assert len(row["proposal_sha256"]) == 64
+        assert row["proposal_sha256"] == with_proposal["proposal_sha256"]
+        assert with_proposal["synthetic_proposal"]["authority"] == "ADVISORY_ONLY"

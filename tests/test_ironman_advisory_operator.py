@@ -80,9 +80,15 @@ async def test_ingress_disabled_by_default_and_empty_targets_required(prepared):
 
 @pytest.mark.parametrize("config", [
     {},
-    {"endpoint": "https://example.invalid/api/chat", "model": "fixture", "timeout_seconds": 10},
-    {"endpoint": "http://127.0.0.1:11434/api/chat", "model": "fixture:cloud", "timeout_seconds": 10},
-    {"endpoint": "http://127.0.0.1:11434/api/chat", "model": "fixture", "timeout_seconds": True},
+    {"endpoint": "https://example.invalid/api/chat", "model": "fixture", "timeout_seconds": 10,
+     "expected_model_sha256": "a" * 64},
+    {"endpoint": "http://127.0.0.1:11434/api/chat", "model": "fixture:cloud", "timeout_seconds": 10,
+     "expected_model_sha256": "a" * 64},
+    {"endpoint": "http://127.0.0.1:11434/api/chat", "model": "fixture", "timeout_seconds": True,
+     "expected_model_sha256": "a" * 64},
+    {"endpoint": "http://127.0.0.1:11434/api/chat", "model": "fixture", "timeout_seconds": 10},
+    {"endpoint": "http://127.0.0.1:11434/api/chat", "model": "fixture", "timeout_seconds": 10,
+     "expected_model_sha256": None},
 ])
 def test_worker_cannot_configure_untrusted_endpoint_or_adapter(prepared, config):
     with pytest.raises((PermissionError, ValueError)):

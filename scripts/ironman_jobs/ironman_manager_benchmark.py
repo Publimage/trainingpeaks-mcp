@@ -15,7 +15,8 @@ from typing import Any
 from scripts.ironman_jobs.ironman_advisory_journal import MODEL_REF
 from scripts.ironman_jobs.ironman_dynamic_request_store import TOKEN, require
 from scripts.ironman_jobs.ironman_model_inference import (
-    InferenceAdapter, InferenceResult, LocalOllamaAdapter, _object, freeze_request,
+    InferenceAdapter, InferenceResult, LocalOllamaAdapter, ModelIdentityRejected, ModelUnavailable,
+    _canonical, _object, freeze_request,
     prepare_agent_request, propose,
 )
 
@@ -79,7 +80,8 @@ def score_case(case: dict[str, Any], result: InferenceResult) -> dict[str, Any]:
             "human_review_required": True}
 
 
-def run_manager_benchmark(data_dir: Path, adapter: InferenceAdapter, *, model_ref: str) -> dict[str, Any]:
+def run_manager_benchmark(data_dir: Path, adapter: InferenceAdapter, *, model_ref: str,
+                          include_synthetic_proposals: bool = False) -> dict[str, Any]:
     """Run one attempt per frozen synthetic case; no implicit retries or fallback."""
     require(type(model_ref) is str and MODEL_REF.fullmatch(model_ref) is not None,
             "ADVISORY_MODEL_REF_INVALID")
@@ -100,7 +102,12 @@ def run_manager_benchmark(data_dir: Path, adapter: InferenceAdapter, *, model_re
             result = InferenceResult("ADAPTER_ERROR", "ADAPTER_FAILED", request_sha)
         require(result.request_sha256 == request_sha, "MANAGER_BENCHMARK_REQUEST_DRIFT")
         scored = score_case(case, result)
-        rows.append({**scored, "elapsed_ms": round((time.monotonic() - start) * 1000, 3)})
+        row = {**scored, "elapsed_ms": round((time.monotonic() - start) * 1000, 3),
+               "proposal_sha256": hashlib.sha256(_canonical(result.proposal)).hexdigest()
+               if result.proposal is not None else None}
+        if include_synthetic_proposals:
+            row["synthetic_proposal"] = result.proposal
+        rows.append(row)
     return {"schema": "IRONMAN_MANAGER_BENCHMARK_REPORT_V1", "classification": "SYNTHETIC",
             "benchmark_sha256": fingerprint, "model_ref": model_ref, "case_count": len(rows),
             "deterministic_pass_count": sum(row["deterministic_pass"] for row in rows), "cases": rows,
@@ -114,9 +121,29 @@ def main() -> int:
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--timeout-seconds", type=float, default=30)
+    parser.add_argument("--model-sha256")
+    parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--include-synthetic-proposals", action="store_true")
     args = parser.parse_args()
-    adapter = LocalOllamaAdapter(args.endpoint, args.model, args.timeout_seconds)
-    report = run_manager_benchmark(args.data_dir, adapter, model_ref=args.model)
+    if not args.preflight_only and not args.model_sha256:
+        parser.error("--model-sha256 is required for inference")
+    try:
+        adapter = LocalOllamaAdapter(args.endpoint, args.model, args.timeout_seconds, args.model_sha256)
+        before = adapter.inspect()
+        if args.preflight_only:
+            report = {"schema": "IRONMAN_LOCAL_MODEL_PREFLIGHT_V1", "status": "INVENTORY_ONLY",
+                      "model_inventory": before, "inference_calls": 0, "provider_writes": 0}
+            print(json.dumps(report, sort_keys=True))
+            return 0
+        report = run_manager_benchmark(args.data_dir, adapter, model_ref=adapter.model_ref,
+                                       include_synthetic_proposals=args.include_synthetic_proposals)
+        if adapter.inspect() != before:
+            raise ModelIdentityRejected("LOCAL_MODEL_INVENTORY_CHANGED")
+        report["model_inventory"] = before
+    except (ModelUnavailable, ModelIdentityRejected, ValueError):
+        print(json.dumps({"schema": "IRONMAN_LOCAL_MODEL_PREFLIGHT_V1",
+                          "status": "LOCAL_MODEL_PREFLIGHT_OR_IDENTITY_FAILED", "provider_writes": 0}))
+        return 2
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     return 0 if report["deterministic_pass_count"] == report["case_count"] else 2
 
