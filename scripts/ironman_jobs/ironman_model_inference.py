@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -129,6 +130,46 @@ def propose(request: InferenceRequest, adapter: InferenceAdapter) -> InferenceRe
     return InferenceResult("PROPOSAL_READY", "ADVISORY_ONLY", digest, proposal)
 
 
+def prepare_agent_request(
+    *, data_dir: Path, request_id: str, agent_ref: str,
+    classification: str, context: dict[str, Any],
+) -> InferenceRequest:
+    """Load a versioned agent and output schema from trusted local configuration.
+
+    The caller must establish the data classification and evidence provenance.
+    This loader does not authorize access to any source or action.
+    """
+    if classification != "SYNTHETIC":
+        raise ValueError("SYNTHETIC_ONLY")
+    root = data_dir.resolve()
+    registry = _object((root / "ironman_manager_agents_v1.json").read_bytes())
+    if registry.get("schema") != "IRONMAN_AGENT_DEFINITIONS_V1":
+        raise ValueError("AGENT_REGISTRY_INVALID")
+    agents = registry.get("agents")
+    if type(agents) is not list:
+        raise ValueError("AGENT_REGISTRY_INVALID")
+    matches = [a for a in agents if type(a) is dict and a.get("agent_ref") == agent_ref]
+    if len(matches) != 1:
+        raise ValueError("AGENT_REF_NOT_UNIQUE")
+    agent = matches[0]
+    schema_name = agent.get("output_contract")
+    if not isinstance(schema_name, str) or Path(schema_name).name != schema_name:
+        raise ValueError("AGENT_SCHEMA_PATH_INVALID")
+    schema_path = (root / schema_name).resolve()
+    if schema_path.parent != root:
+        raise ValueError("AGENT_SCHEMA_PATH_INVALID")
+    schema = _object(schema_path.read_bytes())
+    payload = {
+        "agent": {
+            key: agent[key]
+            for key in ("agent_ref", "role", "sources", "instructions", "capabilities", "escalate")
+        },
+        "context": context,
+        "authority": "ADVISORY_ONLY",
+    }
+    return InferenceRequest(request_id, agent_ref, classification, payload, schema)
+
+
 @dataclass(frozen=True)
 class LocalOllamaAdapter:
     """Explicit loopback-only Ollama adapter; no discovery or implicit fallback."""
@@ -150,7 +191,10 @@ class LocalOllamaAdapter:
             or url.path != "/api/chat" or url.query or url.fragment
         ):
             raise ValueError("LOCAL_ENDPOINT_REQUIRED")
-        if not self.model.strip() or not 0 < self.timeout_seconds <= 120:
+        if (
+            not self.model.strip() or "/" in self.model or self.model.lower().endswith("-cloud")
+            or not 0 < self.timeout_seconds <= 120
+        ):
             raise ValueError("MODEL_CONFIGURATION_INVALID")
 
     def complete(self, *, payload: bytes, output_schema: dict[str, Any]) -> bytes:

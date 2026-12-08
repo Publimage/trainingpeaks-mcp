@@ -22,7 +22,7 @@
         "request_clarification",
         "escalate"
       ],
-      "output_contract": "IRONMAN_INFERENCE_REQUEST_V1 with trusted task-specific JSON schema",
+      "output_contract": "ironman_manager_proposal_schema_v1.json",
       "escalate": [
         "ambiguous_target",
         "missing_authorization",
@@ -46,7 +46,7 @@
       "capabilities": [
         "propose_review"
       ],
-      "output_contract": "data/coaching_radar_ai_provider_review_schema_v1.json",
+      "output_contract": "coaching_radar_ai_provider_review_schema_v1.json",
       "escalate": [
         "missing_context",
         "invalid_output",

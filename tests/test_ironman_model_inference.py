@@ -5,10 +5,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from scripts.ironman_jobs.coaching_radar_ai_context_compiler_v0 import compile_selective_context
+from scripts.ironman_jobs.coaching_radar_ai_provider_payload_v1 import build_provider_payload
 from scripts.ironman_jobs.ironman_model_inference import (
     InferenceRequest,
     LocalOllamaAdapter,
     ModelUnavailable,
+    prepare_agent_request,
     propose,
 )
 from scripts.ironman_jobs.reconcile_coaching_radar_ai_provider_review_v1 import (
@@ -76,8 +79,6 @@ def test_unavailable_model_returns_wait_state_without_fallback():
     assert result.status == "WAITING_MODEL"
     assert result.proposal is None
     assert fake.calls == 1
-    # Deterministic work remains independent of the inference call.
-    assert sum([1, 2, 3]) == 6
 
 
 def test_schema_ref_never_resolved():
@@ -165,3 +166,94 @@ def test_reuse_historical_radar_schema_reconciler_and_scorer():
     assert score_review(review, case, scoring)["pass"] is True
     output["trainingpeaks_writes"] = 1
     assert propose(request(schema=schema), Fake(json.dumps(output).encode())).status == "INVALID_OUTPUT"
+
+
+def test_agent_registry_and_manager_schema_used_for_request():
+    prepared = prepare_agent_request(
+        data_dir=Path("data"), request_id="fixture-2", agent_ref="manager@1",
+        classification="SYNTHETIC", context={"request": "ambiguous target"},
+    )
+    assert prepared.payload["agent"]["agent_ref"] == "manager@1"
+    output = {
+        "schema": "IRONMAN_MANAGER_PROPOSAL_V1", "authority": "ADVISORY_ONLY",
+        "action": "clarify", "target_hint": None, "evidence_refs": [],
+        "rationale": "Target is ambiguous", "uncertainty": "Missing identity",
+        "questions": ["Which synthetic target?"],
+    }
+    assert propose(prepared, Fake(json.dumps(output).encode())).status == "PROPOSAL_READY"
+    output["questions"] = []
+    assert propose(prepared, Fake(json.dumps(output).encode())).status == "INVALID_OUTPUT"
+    with pytest.raises(ValueError, match="AGENT_REF_NOT_UNIQUE"):
+        prepare_agent_request(
+            data_dir=Path("data"), request_id="fixture-2", agent_ref="unknown@1",
+            classification="SYNTHETIC", context={},
+        )
+
+
+def test_local_runtime_unavailable_has_no_fallback(monkeypatch):
+    def handler(req):
+        raise httpx.ConnectError("fixture failure", request=req)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    result = propose(request(), LocalOllamaAdapter("http://127.0.0.1:11434/api/chat", "fixture"))
+    assert result.status == "WAITING_MODEL"
+    assert result.proposal is None
+
+
+def test_local_adapter_rejects_explicit_cloud_model():
+    with pytest.raises(ValueError, match="MODEL_CONFIGURATION_INVALID"):
+        LocalOllamaAdapter("http://127.0.0.1:11434/api/chat", "fixture-cloud")
+
+
+def test_recovered_compiler_and_payload_with_synthetic_identity():
+    roles = ["athlete_card", "master_coaching_context"]
+    contents = {
+        "athlete_card": "# Profile\nSynthetic Example; TSS and RPE need review.",
+        "master_coaching_context": "# Data\nVerify TSS, thresholds, sensors and RPE together.",
+        "specialist:0": "# Review\nCoach decides using evidence and uncertainty.",
+    }
+    index = {
+        role: {"title": role, "document_id": "fixture-" + role,
+               "source_version": "1", "content_sha256": "a" * 64}
+        for role in roles
+    }
+    index["specialist_documents"] = [{
+        "title": "fixture", "document_id": "fixture-specialist",
+        "source_version": "1", "content_sha256": "b" * 64,
+    }]
+    radar = {
+        "status": "YELLOW", "review_required": True, "evidence_sha256": "c" * 64,
+        "alerts": [{"category": "TSS_DATA_QUALITY", "detail": "Synthetic Example",
+                    "workout_id": "fixture-workout"}],
+        "upcoming": [], "data_quality": {"wellness_metrics_count": 0},
+    }
+    packet = {
+        "schema": "IRONMAN_COACHING_RADAR_AI_INPUT_V1", "mode": "SHADOW_READ_ONLY",
+        "athlete_id": 42424242, "athlete_name": "Synthetic Example",
+        "as_of": "2000-01-01", "input_fingerprint_sha256": "d" * 64,
+        "radar": radar, "knowledge_base": {
+            "context_fingerprint_sha256": "e" * 64, "source_index": index, "contents": contents,
+        },
+    }
+    compiled = compile_selective_context(packet, max_total_chars=6000)
+    assert compiled["selected_char_count"] <= 6000
+    assert compiled["ai_calls"] == 0
+    assert compiled["trainingpeaks_writes"] == 0
+    private = {
+        "schema": "IRONMAN_RADAR_AI_PRIVATE_BENCHMARK_CASE_V1",
+        "athlete_id": packet["athlete_id"], "athlete_name": packet["athlete_name"],
+        "as_of": packet["as_of"], "radar": radar, "selective_context": compiled,
+    }
+    schema = json.loads(Path("data/coaching_radar_ai_provider_review_schema_v1.json").read_text())
+    taxonomy = json.loads(Path("data/coaching_radar_ai_behavior_taxonomy_v1.json").read_text())
+    payload = build_provider_payload(private, output_schema=schema, behavior_taxonomy=taxonomy)
+    serialized = json.dumps(payload)
+    assert "Synthetic Example" not in serialized
+    assert "42424242" not in serialized
+    assert "fixture-workout" not in serialized
+    assert "fixture-specialist" not in serialized
+    assert payload["trainingpeaks_writes"] == 0

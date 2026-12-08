@@ -19,9 +19,15 @@ The existing runner and ledger remain responsible for durable execution and
 recovery. Wiring the waiting state to that ledger remains a separate integration
 step. The agent definitions JSON is a versioned candidate, not an installed
 permission manifest or replacement for the canonical Knowledge Base.
+prepare_agent_request reads a selected versioned definition and its task schema
+from a trusted local data directory; it cannot grant access or verify evidence.
+The Manager output schema describes proposals only. The caller must resolve
+actual targets and verified receipts independently.
 
 LocalOllamaAdapter accepts a configured literal loopback URL and model identifier.
 It never uses environment proxies, redirects, cloud fallback or model tool calls.
+A loopback endpoint alone does not prove that the local runtime has no egress;
+verify runtime/network policy and model provenance before allowing real data.
 It returns a JSON proposal checked against the trusted task schema. Only test
 doubles are used here; no local model availability, quality, latency, memory,
 concurrency or server migration is claimed.

@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IRONMAN Manager Proposal V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "authority",
+    "action",
+    "target_hint",
+    "evidence_refs",
+    "rationale",
+    "uncertainty",
+    "questions"
+  ],
+  "properties": {
+    "schema": {
+      "const": "IRONMAN_MANAGER_PROPOSAL_V1"
+    },
+    "authority": {
+      "const": "ADVISORY_ONLY"
+    },
+    "action": {
+      "enum": [
+        "route",
+        "clarify",
+        "read_receipt",
+        "escalate"
+      ]
+    },
+    "target_hint": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "evidence_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "rationale": {
+      "type": "string",
+      "minLength": 1
+    },
+    "uncertainty": {
+      "type": "string",
+      "minLength": 1
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "clarify"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "questions": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "action": {
+            "const": "read_receipt"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "target_hint": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  ]
+}
