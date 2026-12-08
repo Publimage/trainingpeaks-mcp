@@ -16,8 +16,7 @@ Use ironman_model_inference.propose with an explicit InferenceAdapter. Its resul
 is advisory; READY does not create a ChangeSet, grant scope, or execute anything.
 WAITING_MODEL pauses only a model-dependent request; no fallback is selected.
 The existing runner and ledger remain responsible for durable execution and
-recovery. Wiring the waiting state to that ledger remains a separate integration
-step. The agent definitions JSON is a versioned candidate, not an installed
+recovery. The existing DraftStore now has additive advisory-only checkpoint tables. A host-bound Prefect task can resume a prepared synthetic inference request by ID. The production dispatcher, signed command modes and deployed flows are unchanged; their integration remains a separate acceptance gate. The agent definitions JSON is a versioned candidate, not an installed
 permission manifest or replacement for the canonical Knowledge Base.
 prepare_agent_request reads a selected versioned definition and its task schema
 from a trusted local data directory; it cannot grant access or verify evidence.
@@ -32,11 +31,38 @@ It returns a JSON proposal checked against the trusted task schema. Only test
 doubles are used here; no local model availability, quality, latency, memory,
 concurrency or server migration is claimed.
 
-Run from repository root in the existing dev environment:
-    python -m pytest -q tests/test_ironman_model_inference.py
+Run from repository root in the existing dev environment (Prefect supplies jsonschema; explicitly pin that dependency for a future standalone runtime):
+    python -m pytest -q tests/test_ironman_model_inference.py tests/test_ironman_advisory_journal.py
 
 Next acceptance: independent CI on this isolated branch; recover historical tests
 with synthetic identities only; audit the private frozen AI-3/AI-4 manifest in its
 existing staging location using an authorized read-only path; wire the boundary
 to existing durable request state; run a local model benchmark on representative
 hardware only after approval and privacy review. Keep PR60 and V2 independent.
+
+## Durable advisory checkpoint (synthetic only)
+
+AdvisoryInferenceJournal uses the already-open private DraftStore SQLite database
+and its write transaction/inode checks. The additive request and attempt tables
+are not operation drafts or an execution queue. Request JSON is canonical and
+immutable by request ID. A changed input under an existing ID is a conflict.
+Each explicit attempt records the configured model reference and a bound receipt.
+No model result creates or approves an operation draft, enables a writer or
+publishes anything. Invalid or unexpected adapter output is terminal for that
+request; WAITING_MODEL can be explicitly resumed, with no silent fallback.
+A per-request lock uses the existing POSIX primitive. A live concurrent attempt
+returns BUSY. A crashed synthetic attempt can be marked INTERRUPTED after that
+lock is acquired; recomputing inference is safe only within this no-write,
+no-paid-call scope. The deterministic provider ledger and its stricter recovery
+rules remain untouched. No second scheduler or automatic retry loop is created.
+
+create_advisory_task binds the existing private store path and chosen model in
+trusted host code; only the request ID is passed to the Prefect task. This task
+is not exposed as MCP or registered/deployed. Use only a trusted synthetic
+fixture source; a classification label is not an automated privacy classifier.
+No live database migrations have been executed. Production admission, instance
+isolation, model/runtime egress policy and receipt publication still need their
+own integration tests. A full benchmark remains outstanding.
+
+Historical tests are recovered with synthetic identities, not the old private
+benchmark fixtures. The original source/schema blobs are not modified.

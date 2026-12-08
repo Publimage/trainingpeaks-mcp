@@ -91,38 +91,69 @@ class InferenceAdapter(Protocol):
         ...
 
 
+def freeze_request(request: InferenceRequest) -> bytes:
+    """Canonical validated bytes shared by the inference boundary and durable store."""
+    if request.classification != "SYNTHETIC":
+        raise ValueError("SYNTHETIC_ONLY")
+    if (
+        not isinstance(request.request_id, str) or not request.request_id.strip()
+        or not isinstance(request.agent_ref, str) or not request.agent_ref.strip()
+    ):
+        raise ValueError("REQUEST_IDENTITY_REQUIRED")
+    raw = _canonical({
+        "schema": "IRONMAN_INFERENCE_REQUEST_V1",
+        "request_id": request.request_id,
+        "agent_ref": request.agent_ref,
+        "classification": request.classification,
+        "payload": request.payload,
+        "output_schema": request.output_schema,
+    })
+    frozen = _object(raw)
+    schema = frozen["output_schema"]
+    if type(frozen["payload"]) is not dict:
+        raise ValueError("OBJECT_PAYLOAD_REQUIRED")
+    if type(schema) is not dict or schema.get("type") != "object":
+        raise ValueError("OBJECT_SCHEMA_REQUIRED")
+    _reject_refs(schema)
+    Draft202012Validator.check_schema(schema)
+    return raw
+
+
+def restore_request(raw: bytes) -> InferenceRequest:
+    """Restore only the exact canonical, versioned request representation."""
+    body = _object(raw)
+    if set(body) != {"schema", "request_id", "agent_ref", "classification", "payload", "output_schema"}:
+        raise ValueError("REQUEST_FIELDS_INVALID")
+    if body.pop("schema") != "IRONMAN_INFERENCE_REQUEST_V1":
+        raise ValueError("REQUEST_SCHEMA_INVALID")
+    request = InferenceRequest(**body)
+    if freeze_request(request) != raw:
+        raise ValueError("REQUEST_CANONICAL_MISMATCH")
+    return request
+
+
+def validate_proposal(raw_request: bytes, raw_response: bytes) -> dict[str, Any]:
+    """Validate response against the frozen schema, never an adapter-mutated copy."""
+    proposal = _object(raw_response)
+    validator = Draft202012Validator(_object(raw_request)["output_schema"])
+    if not validator.is_valid(proposal):
+        raise InvalidModelOutput("OUTPUT_SCHEMA_INVALID")
+    return proposal
+
+
 def propose(request: InferenceRequest, adapter: InferenceAdapter) -> InferenceResult:
     """Return a proposal or a bounded failure state, never an approved operation."""
     if request.classification != "SYNTHETIC":
         return InferenceResult("BLOCKED_POLICY", "SYNTHETIC_ONLY")
-    if not request.request_id.strip() or not request.agent_ref.strip():
-        return InferenceResult("BLOCKED_POLICY", "REQUEST_IDENTITY_REQUIRED")
     try:
-        # Bind the proposal to the precise frozen request, not mutable caller objects.
-        raw = _canonical({
-            "schema": "IRONMAN_INFERENCE_REQUEST_V1",
-            "request_id": request.request_id,
-            "agent_ref": request.agent_ref,
-            "classification": request.classification,
-            "payload": request.payload,
-            "output_schema": request.output_schema,
-        })
-        frozen = _object(raw)
-        schema = frozen["output_schema"]
-        if type(schema) is not dict or schema.get("type") != "object":
-            raise ValueError("OBJECT_SCHEMA_REQUIRED")
-        _reject_refs(schema)
-        Draft202012Validator.check_schema(schema)
+        raw = freeze_request(request)
     except (ValueError, TypeError, SchemaError, RecursionError):
         return InferenceResult("BLOCKED_POLICY", "INVALID_REQUEST")
     digest = hashlib.sha256(raw).hexdigest()
+    frozen = _object(raw)
     try:
-        response = adapter.complete(payload=_canonical(frozen["payload"]), output_schema=schema)
-        proposal = _object(response)
-        # Re-read from the immutable request: adapter cannot change the gate schema.
-        validator = Draft202012Validator(_object(raw)["output_schema"])
-        if not validator.is_valid(proposal):
-            raise InvalidModelOutput("OUTPUT_SCHEMA_INVALID")
+        response = adapter.complete(payload=_canonical(frozen["payload"]), output_schema=frozen["output_schema"])
+        proposal = validate_proposal(raw, response)
     except ModelUnavailable:
         return InferenceResult("WAITING_MODEL", "MODEL_UNAVAILABLE", digest)
     except (InvalidModelOutput, ValueError, TypeError, RecursionError):
@@ -192,7 +223,7 @@ class LocalOllamaAdapter:
         ):
             raise ValueError("LOCAL_ENDPOINT_REQUIRED")
         if (
-            not self.model.strip() or "/" in self.model or self.model.lower().endswith("-cloud")
+            not self.model.strip() or "/" in self.model or self.model.lower().endswith(("-cloud", ":cloud"))
             or not 0 < self.timeout_seconds <= 120
         ):
             raise ValueError("MODEL_CONFIGURATION_INVALID")
