@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 from scripts.ironman_jobs.ironman_authorization import require
+from scripts.ironman_jobs.ironman_installation_profile import DEFAULT_WORK_POOL, validate_work_pool
 from scripts.ironman_jobs.ironman_unified_changeset_engine import digest
 
 
@@ -46,8 +47,11 @@ class PrefectProcessLauncher:
         timeout=90,
         reconcile_invocation=None,
         coordination_path=None,
+        work_pool_name=DEFAULT_WORK_POOL,
     ):
         self.deployment_id = UUID(str(deployment_id))
+        # Host-only pin; serialized requests cannot choose their worker pool.
+        self.work_pool_name = validate_work_pool(work_pool_name)
         require(callable(provision_invocation), "TRUSTED_ISSUER_PORT_REQUIRED")
         require(callable(resolve_identity), "TRUSTED_DISPATCH_IDENTITY_REQUIRED")
         self.provision_invocation, self.timeout = provision_invocation, timeout
@@ -96,7 +100,7 @@ class PrefectProcessLauncher:
             deployment = await client.read_deployment(self.deployment_id)
             entrypoint = "scripts/ironman_jobs/ironman_unified_prefect_flow.py:unified_changeset_flow"
             require(
-                deployment.work_pool_name == "ironman-prefect-staging-process" and deployment.entrypoint == entrypoint,
+                deployment.work_pool_name == self.work_pool_name and deployment.entrypoint == entrypoint,
                 "PREFECT_DEPLOYMENT_NOT_PINNED",
             )
             require(

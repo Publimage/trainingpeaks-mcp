@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from tp_mcp.bridge_tls import BridgeHTTPServer, BridgeTLSError, authenticated_peer, tls_context, validate_tls_config
+from tp_mcp.bridge_tls import (
+    BridgeHTTPServer,
+    BridgeTLSError,
+    authenticated_peer,
+    private_bridge_ip,
+    tls_context,
+    validate_tls_config,
+)
 from tp_mcp.client.context import athlete_override
 from tp_mcp.swim_audit_bridge import authorize_request, build_swim_input, validate_allowlist
 from tp_mcp.tools.metrics import tp_get_metrics
@@ -47,13 +54,13 @@ def _load_config(path: Path | None = None) -> dict[str, Any] | None:
     allowed_athletes = {str(x).strip() for x in raw.get("allowed_athletes", []) if str(x).strip()}
     result_writer_sources = {str(x).strip() for x in raw.get("result_writer_sources", []) if str(x).strip()}
     max_window_days = int(raw.get("max_window_days") or 0)
-    if not host.startswith("10.") or not (1024 <= port <= 65535):
+    if not private_bridge_ip(host) or not (1024 <= port <= 65535):
         raise BridgeConfigError("PRIVATE_BIND_REQUIRED")
-    if not allowed_sources or not all(x.startswith("10.") for x in allowed_sources):
+    if not allowed_sources or not all(private_bridge_ip(x) for x in allowed_sources):
         raise BridgeConfigError("PRIVATE_SOURCE_ALLOWLIST_REQUIRED")
     if not allowed_athletes or not all(x.isdigit() for x in allowed_athletes):
         raise BridgeConfigError("ATHLETE_ALLOWLIST_REQUIRED")
-    if not result_writer_sources or not all(x.startswith("10.") for x in result_writer_sources):
+    if not result_writer_sources or not all(private_bridge_ip(x) for x in result_writer_sources):
         raise BridgeConfigError("RESULT_WRITER_ALLOWLIST_REQUIRED")
     if not 1 <= max_window_days <= 31:
         raise BridgeConfigError("INVALID_MAX_WINDOW_DAYS")

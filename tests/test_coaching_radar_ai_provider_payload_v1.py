@@ -165,3 +165,19 @@ def test_provider_payload_redacts_other_roster_identity_from_global_context():
     assert "sample" not in text
     assert "beta" not in text
     assert "900000003" not in text
+
+
+def test_contact_spans_are_removed_before_partial_name_or_id_replacement():
+    case = _case()
+    case["selective_context"]["excerpts"][0]["excerpt"] = (
+        "Fixture Alpha; fixture.alpha@example.invalid; "
+        "https://example.invalid/fixture/900000001; "
+        "+39 900000001; TrainingPeaks ID: 900000001"
+    )
+    excerpt = _payload(case)["context"]["excerpts"][0]["excerpt"]
+    assert excerpt.count("<EMAIL>") == 1
+    assert excerpt.count("<URL>") == 1
+    assert excerpt.count("<PHONE>") == 1
+    assert "<ATHLETE_ID>" in excerpt
+    for private in ("fixture", "alpha", "example.invalid", "900000001", "+39", "@"):
+        assert private not in excerpt.lower()

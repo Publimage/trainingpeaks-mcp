@@ -13,15 +13,9 @@ from typing import Any
 
 SCHEMA = "IRONMAN_RADAR_AI_PROVIDER_PAYLOAD_V1"
 
-_EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+_EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECASE)
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d[\d .()/-]{7,}\d)(?!\d)")
-_URL_RE = re.compile(r"(?i)https?://[^\s)\]}>]+")
-
-
-def _replace_literal(text: str, value: str, replacement: str) -> str:
-    if not value:
-        return text
-    return re.sub(re.escape(value), replacement, text, flags=re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s)\]}>]+", re.IGNORECASE)
 
 
 def _redact_text(
@@ -32,33 +26,46 @@ def _redact_text(
     additional_names: tuple[str, ...] = (),
     additional_ids: tuple[int, ...] = (),
 ) -> str:
-    out = text
+    """Replace original spans once, prioritizing complete contact identifiers.
+
+    Sequential name substitution could split an email or URL before the
+    contact filter ran. Never scan replacement markers as if they were input.
+    """
     all_names = tuple(dict.fromkeys((athlete_name, *additional_names)))
-    all_ids = tuple(dict.fromkeys((athlete_id, *additional_ids)))
-    for name in all_names:
-        out = _replace_literal(out, name, "<ATHLETE>")
-    name_tokens = {
+    all_ids = {str(value) for value in (athlete_id, *additional_ids)}
+    names = sorted((name for name in all_names if name), key=lambda s: (-len(s), s.casefold(), s))
+    tokens = {
         part.strip(".,;:()[]{}")
-        for name in all_names
+        for name in names
         for part in name.split()
     }
-    for token in sorted(
-        name_tokens,
-        key=len,
-        reverse=True,
-    ):
-        if len(token) >= 3:
-            out = re.sub(
-                rf"(?i)(?<![A-ZÀ-ÖØ-öø-ÿ]){re.escape(token)}(?![A-ZÀ-ÖØ-öø-ÿ])",
-                "<ATHLETE_NAME_PART>",
-                out,
-            )
-    for private_id in all_ids:
-        out = re.sub(rf"(?<!\d){re.escape(str(private_id))}(?!\d)", "<ATHLETE_ID>", out)
-    out = _EMAIL_RE.sub("<EMAIL>", out)
-    out = _PHONE_RE.sub("<PHONE>", out)
-    out = _URL_RE.sub("<URL>", out)
-    return out
+    parts = sorted((token for token in tokens if len(token) >= 3), key=lambda s: (-len(s), s.casefold(), s))
+
+    def alternatives(values) -> str:
+        return "|".join(re.escape(value) for value in values) or r"(?!)"
+
+    ids = alternatives(sorted(all_ids, key=lambda s: (-len(s), s)))
+    # Earliest original span wins; whole URL/email/phone wins at a common start.
+    # A standalone known numeric ID stays an ID marker, not a phone marker.
+    pattern = re.compile(
+        rf"(?P<url>{_URL_RE.pattern})|(?P<email>{_EMAIL_RE.pattern})|"
+        rf"(?P<phone>{_PHONE_RE.pattern})|(?P<id>(?<!\d)(?:{ids})(?!\d))|"
+        rf"(?P<name>{alternatives(names)})|"
+        rf"(?P<part>(?<![A-ZÀ-ÖØ-öø-ÿ])(?:{alternatives(parts)})(?![A-ZÀ-ÖØ-öø-ÿ]))",
+        re.IGNORECASE,
+    )
+    markers = {
+        "url": "<URL>", "email": "<EMAIL>", "phone": "<PHONE>",
+        "id": "<ATHLETE_ID>", "name": "<ATHLETE>", "part": "<ATHLETE_NAME_PART>",
+    }
+
+    def redact(match: re.Match[str]) -> str:
+        if match.lastgroup == "phone" and match.group() in all_ids:
+            return markers["id"]
+        assert match.lastgroup is not None
+        return markers[match.lastgroup]
+
+    return pattern.sub(redact, text)
 
 
 def _role_label(role: str) -> str:

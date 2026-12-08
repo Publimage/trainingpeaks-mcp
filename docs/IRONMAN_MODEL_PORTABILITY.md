@@ -72,3 +72,46 @@ The existing Prefect runtime test module exercises the host-bound task using its
 local test harness and synthetic provider; while the model is unavailable, the
 ordinary ChangeSet preview proceeds. The same advisory request is then resumed
 and replayed without another model call. No production worker is changed.
+
+
+## Installation coordinates and relocation rehearsal
+
+Stage 2 CI on Python 3.13: 2189 passed, one historical privacy test failed
+when a synthetic name appeared inside an email. The redactor now replaces
+complete original contact spans before overlapping names/IDs; existing privacy
+assertions remain, including a new overlap regression. Do not regenerate the
+frozen real benchmark in place. A new payload version/digest must be compared
+explicitly; no real data is approved by these tests.
+
+The existing unified deployment YAML remains the staging template. From a
+protected owner-only host JSON file, InstallationProfile reads schema
+IRONMAN_INSTALLATION_PROFILE_V1, work_pool_name and absolute source_directory.
+render_deployment changes only the work pool and working directory of the
+reviewed preview-only template, preserving no schedules/no privileged defaults.
+Pass profile.work_pool_name to the existing PrefectProcessLauncher constructor;
+the configured deployment UUID, expected pool, fixed entrypoint, signed
+invocation, human authority and idempotency gates remain. The legacy default
+pin is unchanged. No deployment creation is performed by this helper.
+
+The already protected IRONMAN_PRIVATE_BRIDGE_TLS_CONFIG client file may contain
+an optional bridge_origin (literal https://RFC1918-or-loopback-IPv4:port).
+The current fixed origin remains the legacy default if omitted. The unified
+and swim clients use the same validated snapshot for mTLS material and origin,
+and retain fixed endpoint paths, no redirects/proxies, exact response binding.
+Other legacy opener callers deny a relocated config rather than silently
+contact the old host. Server binding and source allowlists use exact IPv4
+RFC1918 or loopback literals; no wildcard/public IP, DNS, CIDR or arbitrary
+route. mTLS, peer fingerprints, role and resource authorization remain required.
+New IPs need the correct host PKI/SAN, exact allowlisted source and reviewed
+server config. Existing staging and production services are not changed.
+
+The synthetic relocation test uses SQLite Connection.backup, the existing
+private state primitive, new directory/inodes, integrity_check and readback
+of ordinary drafts, advisory pending/terminal receipts and ledger history.
+Destination replay/resume does not modify the source. It is not a migration
+of a live Prefect server or a backup of credentials. A real cutover requires
+quiescing all workers/ingress, no unresolved claims or invocation deliveries,
+coherent backups of all state and protected authority configuration, an isolated
+restore with zero-write canaries, and never running both copies as writers.
+Do not reset or discard ledger history, claims, locks or approvals to make a
+restore succeed. Historical receipt and provider gates remain independent.

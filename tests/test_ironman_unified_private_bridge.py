@@ -1,3 +1,4 @@
+from pathlib import Path
 """Offline contract tests for the existing private VPC bridge's unified reads.
 
 All data is synthetic. No TrainingPeaks credentials or external network.
@@ -303,7 +304,7 @@ def test_private_bridge_adapter_projects_changeset_item_to_wire_spec(monkeypatch
             assert json.loads(request.data) == {"spec": wire_spec}
             return response
 
-    monkeypatch.setattr(transport, "bridge_client_opener", Opener)
+    monkeypatch.setattr(transport, "bridge_client_transport", lambda url: (Opener(), url))
     with pytest.raises(ValueError, match="UNIFIED_SPEC_FIELDS"):
         validate_spec(change)
     assert PrivateBridgeReadAdapter().read(change) == record
@@ -321,7 +322,7 @@ def test_prefect_private_client_rejects_wrong_scope_returned_by_bridge(monkeypat
         def read(self,size): return json.dumps(bad).encode()
     class Opener:
         def open(self,request,timeout): return Response()
-    monkeypatch.setattr(transport, "bridge_client_opener",lambda:Opener())
+    monkeypatch.setattr(transport, "bridge_client_transport", lambda url: (Opener(), url))
     with pytest.raises(ValueError,match="UNIFIED_BRIDGE_RESPONSE_MISMATCH"):
         transport._remote_read(original)
 
@@ -379,8 +380,10 @@ def test_private_bridge_preserves_provider_failure_category_without_details(monk
     monkeypatch.setenv("IRONMAN_PRIVATE_BRIDGE_TLS_CONFIG", tls.client_path)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    # Synthetic loopback server only; production URL and VPC policy stay fixed.
-    monkeypatch.setattr(transport, "READ_URL", f"https://127.0.0.1:{server.server_address[1]}{READ_PATH}")
+    # Exercise the actual protected relocation configuration, not a URL monkeypatch.
+    client_cfg = json.loads(Path(tls.client_path).read_text())
+    client_cfg["bridge_origin"] = f"https://127.0.0.1:{server.server_address[1]}"
+    Path(tls.client_path).write_text(json.dumps(client_cfg))
     try:
         with pytest.raises(exception) as failure:
             PrivateBridgeReadAdapter().read(spec())
