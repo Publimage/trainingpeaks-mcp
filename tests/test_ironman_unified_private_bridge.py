@@ -1,4 +1,3 @@
-from pathlib import Path
 """Offline contract tests for the existing private VPC bridge's unified reads.
 
 All data is synthetic. No TrainingPeaks credentials or external network.
@@ -8,6 +7,7 @@ import json
 import threading
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from bridge_tls_fixture import secure_bridge_server, tls_metadata
 
 import pytest
