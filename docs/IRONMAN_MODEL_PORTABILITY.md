@@ -198,3 +198,38 @@ The benchmark includes a hash of each validated proposal; the optional
 --include-synthetic-proposals flag makes those synthetic outputs available
 for qualitative review. Keep that output in a private location. Real data,
 peak RAM, concurrency, cost and qualitative scores remain separate gates.
+
+
+## Legacy receipt coordinates and cutover inventory
+
+The optional result_storage section of the SAME protected
+IRONMAN_PRIVATE_BRIDGE_CONFIG has radar_directory, admin_directory and
+admin_source_host. Both result directories must be distinct, existing,
+owner-only (0700), absolute and free of unsafe parent/symlink aliases.
+The existing Radar/admin result sinks and their existing local readers use
+these coordinates; no second archive or new API is introduced. If absent,
+the old paths and logical admin source identity are retained. The explicit
+relocated profile must remain available to both readers and the bridge.
+An absent explicit profile is not permission to read an old receipt.
+The existing mTLS peer/role/IP and athlete/resource checks are unchanged.
+History and latest writes use the existing private lock primitive and unique
+0600 temp files; unsafe destinations are denied, date is canonical, and
+credentials in recognized nested admin detail fields are redacted. A crash
+between two atomic file replacements still needs history/latest reconciliation.
+No host data has been read or moved by the synthetic tests.
+
+The historical October Prefect admin pull-agent source at the documented
+historical revision uses an HTTP VPC result URL and an OS hostname pin. It is
+not the current proof of an installed producer, and must not be reinstalled
+from that historical revision. Inventory the actual deployed Radar/admin
+producers and their source SHA/config; verify every producer uses the existing
+authenticated HTTPS/mTLS routes and exact logical source identity before
+cutover. Do not relax mTLS or add a plaintext fallback to make migration work.
+Use the existing backup/restore fence in IRONMAN_UNIFIED_PRIVATE_BRIDGE_RUNBOOK:
+quiesce all ingress, writers and control/admin writers; preserve current
+revocations/approvals/claims/worker history, Prefect metadata, protected
+authority config, receipts and benchmark manifest hashes. Verify a separate
+private restore and reconcile newer provider/authority events before
+readmission. Provider snapshots alone are not a full application restore.
+The approved host maintenance access and independent release review remain
+required for any actual service reconfiguration or migration.
