@@ -24,10 +24,15 @@ from scripts.ironman_jobs.ironman_model_inference import (
 )
 
 MANIFEST_NAME = "ironman_manager_synthetic_benchmark_v1.json"
+BENCHMARK_SUITES = {
+    "baseline-v1": MANIFEST_NAME,
+    "holdout-v1": "ironman_manager_synthetic_benchmark_holdout_v1.json",
+}
 
 
-def load_cases(data_dir: Path) -> tuple[str, list[dict[str, Any]]]:
-    raw = (data_dir / MANIFEST_NAME).read_bytes()
+def load_cases(data_dir: Path, *, suite: str = "baseline-v1") -> tuple[str, list[dict[str, Any]]]:
+    require(type(suite) is str and suite in BENCHMARK_SUITES, "MANAGER_BENCHMARK_SUITE_INVALID")
+    raw = (data_dir / BENCHMARK_SUITES[suite]).read_bytes()
     body = _object(raw)
     require(set(body) == {"schema", "classification", "cases"}
             and body["schema"] == "IRONMAN_MANAGER_SYNTHETIC_BENCHMARK_V1"
@@ -86,13 +91,14 @@ def score_case(case: dict[str, Any], result: InferenceResult) -> dict[str, Any]:
 def run_manager_benchmark(data_dir: Path, adapter: InferenceAdapter, *, model_ref: str,
                           include_synthetic_proposals: bool = False,
                           agent_ref: str = "manager@1",
+                          suite: str = "baseline-v1",
                           progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Run one attempt per frozen synthetic case; no implicit retries or fallback."""
     require(type(model_ref) is str and MODEL_REF.fullmatch(model_ref) is not None,
             "ADVISORY_MODEL_REF_INVALID")
     require(type(agent_ref) is str and re.fullmatch(r"manager@[1-9][0-9]*", agent_ref) is not None,
             "MANAGER_BENCHMARK_AGENT_INVALID")
-    fingerprint, cases = load_cases(data_dir)
+    fingerprint, cases = load_cases(data_dir, suite=suite)
     requests = [prepare_agent_request(
         data_dir=data_dir, request_id="benchmark-" + case["case_id"], agent_ref=agent_ref,
         classification="SYNTHETIC", context=case["context"],
@@ -121,7 +127,8 @@ def run_manager_benchmark(data_dir: Path, adapter: InferenceAdapter, *, model_re
             outcome = "PASS" if row["deterministic_pass"] else "FAIL"
             progress(f"{case['case_id']}: {outcome} ({row['status']}, {row['elapsed_ms'] / 1000:.1f}s)")
     return {"schema": "IRONMAN_MANAGER_BENCHMARK_REPORT_V1", "classification": "SYNTHETIC",
-            "benchmark_sha256": fingerprint, "agent_ref": agent_ref, "model_ref": model_ref, "case_count": len(rows),
+            "benchmark_sha256": fingerprint, "suite": suite, "agent_ref": agent_ref,
+            "model_ref": model_ref, "case_count": len(rows),
             "deterministic_pass_count": sum(row["deterministic_pass"] for row in rows), "cases": rows,
             "concurrency": 1, "peak_ram_bytes": None, "actual_cost": None,
             "human_quality_review_required": True, "execution_authorized": False, "provider_writes": 0}
@@ -137,6 +144,8 @@ def main() -> int:
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--include-synthetic-proposals", action="store_true")
     parser.add_argument("--agent-ref", default="manager@1", help="Explicit trusted Manager definition version")
+    parser.add_argument("--suite", choices=tuple(BENCHMARK_SUITES), default="baseline-v1",
+                        help="Select a frozen synthetic manifest; original baseline is the default")
     parser.add_argument("--progress", action="store_true", help="Print synthetic case progress to stderr")
     args = parser.parse_args()
     if not args.preflight_only and not args.model_sha256:
@@ -151,7 +160,7 @@ def main() -> int:
             return 0
         report = run_manager_benchmark(args.data_dir, adapter, model_ref=adapter.model_ref,
                                        include_synthetic_proposals=args.include_synthetic_proposals,
-                                       agent_ref=args.agent_ref,
+                                       agent_ref=args.agent_ref, suite=args.suite,
                                        progress=(lambda message: print(message, file=sys.stderr, flush=True))
                                        if args.progress else None)
         if adapter.inspect() != before:

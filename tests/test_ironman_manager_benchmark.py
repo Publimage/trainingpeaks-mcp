@@ -97,6 +97,14 @@ def test_agent_version_comparison_preserves_baseline_and_scorer():
         "e1dc9f494ef14af5ddb7d8e753230ab0f8b78db62b5f4e7878343f175c06d7f4",
         "04508d0f9c307459eff168a1d313545af5bd2c44420e12e88a266e36a093143a",
     ]
+    assert [row["request_sha256"] for row in candidate["cases"]] == [
+        "281ba24cf5c1863844b71d22c0bc6afe6e246aae86cf46b2b1995517f8dc211e",
+        "c421b326bcde3f40e9601581f99ecaa8000693d236445cd15ef1a12926fa0341",
+        "d0986ffd0271a32076218f8dc5d7d9d28321ef786c45a23a0388eacf2d1fca33",
+        "9aab5cdf8d5c0c0e0a075b2fe5bd572996ce5abb87f553bc38b8c71dfdbfaea7",
+        "530b71e59f25c230e38e6d844a4c39b9aecbac818c44a74a8500225725733bf5",
+        "1008422c03d474ff9cc5914f5001cd1a2120787a886a04b9e24d6a9bb888db31",
+    ]
     assert len(progress) == 2 * len(cases)
     assert progress[0] == cases[0]["case_id"] + ": running"
     assert ": PASS (PROPOSAL_READY," in progress[1]
@@ -122,3 +130,32 @@ def test_candidate_retains_evidence_schema_and_no_fallback_guards(fault, status)
     assert report["deterministic_pass_count"] == 0
     assert all(row["status"] == status for row in report["cases"])
     assert report["provider_writes"] == 0 and not report["execution_authorized"]
+
+
+def test_holdout_is_separate_and_uses_same_scorer_without_sending_labels():
+    baseline_digest, baseline = load_cases(DATA)
+    heldout_digest, heldout = load_cases(DATA, suite="holdout-v1")
+    assert baseline_digest != heldout_digest
+    assert {case["case_id"] for case in baseline}.isdisjoint(case["case_id"] for case in heldout)
+    assert {case["expected"]["action"] for case in heldout} == {"route", "read_receipt", "clarify", "escalate"}
+    adapter = FixtureAdapter(heldout, agent_ref="manager@2")
+    report = run_manager_benchmark(DATA, adapter, model_ref="fixture-local",
+                                   agent_ref="manager@2", suite="holdout-v1")
+    assert report["suite"] == "holdout-v1"
+    assert report["benchmark_sha256"] == heldout_digest
+    assert report["deterministic_pass_count"] == report["case_count"] == len(heldout) == adapter.calls
+    assert report["provider_writes"] == 0 and not report["execution_authorized"]
+    assert all(row["human_review_required"] for row in report["cases"])
+    # The unchanged default still selects the original cases.
+    original = run_manager_benchmark(DATA, FixtureAdapter(baseline), model_ref="fixture-local")
+    assert original["suite"] == "baseline-v1"
+    assert original["benchmark_sha256"] == baseline_digest
+
+
+@pytest.mark.parametrize("suite", ["missing", "../outside.json", "/tmp/input.json", ""])
+def test_unknown_benchmark_suite_rejected_before_model(suite):
+    _, cases = load_cases(DATA)
+    adapter = FixtureAdapter(cases)
+    with pytest.raises(ValueError, match="MANAGER_BENCHMARK_SUITE_INVALID"):
+        run_manager_benchmark(DATA, adapter, model_ref="fixture-local", suite=suite)
+    assert adapter.calls == 0

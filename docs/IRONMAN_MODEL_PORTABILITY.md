@@ -275,3 +275,31 @@ the baseline. These observed cases informed the instruction revision and
 therefore are not an independent holdout. New held-out cases, independent
 qualitative review, egress proof, resource measures and release gates are
 required before production; a 6/6 deterministic pass alone is not sufficient.
+
+
+## Held-out synthetic cases before another instruction revision
+
+The existing benchmark runner now has explicit allowlisted suite names:
+baseline-v1 (default, original six cases) and holdout-v1 (new synthetic
+requests frozen before their first model run). The latter includes Italian
+requests, procedural versus specialist routing, exact receipt identification,
+ambiguous scope, stale approval, unknown outcomes, missing specialist and
+untrusted imported instruction text. It uses the same manifest schema,
+output contract, scorer and adapter. The report records both suite and
+agent_ref. Neither manifest labels nor case IDs are passed to the model.
+Keep manager@2 frozen for this comparison; do not make further changes just
+to pass the six previously observed cases. Run explicitly:
+
+    python -m scripts.ironman_jobs.ironman_manager_benchmark --data-dir data --endpoint http://127.0.0.1:11434/api/chat --model <installed-local-model> --model-sha256 <reviewed-installed-digest> --agent-ref manager@2 --suite holdout-v1 --timeout-seconds 120 --progress --include-synthetic-proposals
+
+This is a new-case evaluation authored by the development workstream, not
+an independently reviewed or confidential test suite. One run is not proof
+of reproducibility. Review the rationale separately: a verified receipt
+must not be confused with verified provider application; preview-only and
+missing readback must be distinguished. Uncertainty must be meaningful and
+grounded, not fabricated numeric confidence. The deterministic score does
+not attest these semantic properties. Do not automatically convert an
+invented target to a valid procedure based on generated prose; any future
+typed routing catalog must come from trusted host state, with independent
+authorization and exact validation. No real data, writes, release or change
+in provider access is authorized by the benchmark.
