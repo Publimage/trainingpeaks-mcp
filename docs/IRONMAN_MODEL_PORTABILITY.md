@@ -303,3 +303,29 @@ invented target to a valid procedure based on generated prose; any future
 typed routing catalog must come from trusted host state, with independent
 authorization and exact validation. No real data, writes, release or change
 in provider access is authorized by the benchmark.
+
+
+## Typed destination inventory: synthetic candidate, not an execution router
+
+The manager@2 new-case run showed incorrect route targets even when the prose
+recognized ambiguity or a missing specialist. manager@3 adds a host-owned
+routing_catalog with exact id, kind (specialist/procedure/receipt), and bound
+evidence_refs. The catalog is prepared by trusted host code, not by an LLM
+or a remote requester. It conveys candidate destinations only, never
+authorization. The output schema limits actions and IDs, and independent
+post-validation rejects missing, invented, cross-kind or unbound destinations.
+No automatic correction of generated answers; missing or invalid proposals
+remain fail-closed. manager@1/@2, their original inputs and hashes, defaults,
+manifest files, scorer and output schema file remain unchanged.
+
+catalog-v1 is a controlled comparison on the eight already observed holdout
+requests, with explicit synthetic host inventory added; it is not an
+independent holdout. Empty catalogs deliberately contain no route or receipt
+destination, but clarify/escalate remain model choices. This measures the
+combined typed host/model contract, not unconstrained model intelligence.
+A live inventory compiler from independently verified registry, state and
+authority is not yet attested. Never infer authorization from a catalog.
+A verified preview receipt still requires deterministic presentation of its
+exact state, not an AI assertion of provider success. Independent semantic
+review, new-case tests, resource measurements, egress proof, and release gates
+remain mandatory before real-data or production use.

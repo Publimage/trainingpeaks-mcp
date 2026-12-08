@@ -159,3 +159,44 @@ def test_unknown_benchmark_suite_rejected_before_model(suite):
     with pytest.raises(ValueError, match="MANAGER_BENCHMARK_SUITE_INVALID"):
         run_manager_benchmark(DATA, adapter, model_ref="fixture-local", suite=suite)
     assert adapter.calls == 0
+
+
+def test_catalog_comparison_keeps_observed_context_and_labels_without_sending_labels():
+    old_digest, old_cases = load_cases(DATA, suite="holdout-v1")
+    digest, cases = load_cases(DATA, suite="catalog-v1")
+    assert old_digest == "0b6e73fad01cf4bbe94228c3bb42bb52bb8d01d5389867051e6e10244f9628a2"
+    assert digest != old_digest
+    assert len(cases) == len(old_cases)
+    for old, new in zip(old_cases, cases):
+        assert old["expected"] == new["expected"]
+        assert {k: v for k, v in new["context"].items() if k != "routing_catalog"} == old["context"]
+    adapter = FixtureAdapter(cases, agent_ref="manager@3")
+    result = run_manager_benchmark(DATA, adapter, model_ref="fixture-local",
+                                   agent_ref="manager@3", suite="catalog-v1")
+    assert result["deterministic_pass_count"] == result["case_count"] == len(cases) == adapter.calls
+    assert result["provider_writes"] == 0 and not result["execution_authorized"]
+
+
+@pytest.mark.parametrize("agent_ref,suite", [("manager@3", "holdout-v1"), ("manager@2", "catalog-v1")])
+def test_catalog_contract_and_suite_cannot_be_silently_mixed(agent_ref, suite):
+    _, cases = load_cases(DATA, suite=suite)
+    adapter = FixtureAdapter(cases, agent_ref=agent_ref)
+    with pytest.raises(ValueError):
+        run_manager_benchmark(DATA, adapter, model_ref="fixture-local", agent_ref=agent_ref, suite=suite)
+    assert adapter.calls == 0
+
+
+def test_holdout_request_hashes_are_preserved():
+    _, cases = load_cases(DATA, suite="holdout-v1")
+    report = run_manager_benchmark(DATA, FixtureAdapter(cases, agent_ref="manager@2"),
+                                   model_ref="fixture-local", agent_ref="manager@2", suite="holdout-v1")
+    assert [row["request_sha256"] for row in report["cases"]] == [
+        "4ecc4ab5408d5b297c0aa5be5bed1009d5abfc6b88e989f47a1e8bb1b883aea1",
+        "aba1fe88f1d5510380f83a5130a45ca5a6879e29fa5e91be8fe3bbc3f0357547",
+        "3cc3160a043eaddfd9f7f6e49601b03958725ce57784e3f5e78186f4c6d470c9",
+        "983e16c193bc0c3f4e34b5753fda9ba99bce8d49da00130c50d8a99fce36cba4",
+        "3adf35fb8c04c2675a18cabffacfd42de65119c5726934b88dfbd64e73c9ed26",
+        "5f605f0da57dfa790cba235e499c404992a2c9eef5c776deb60d59deb977f1e0",
+        "735e1ad51a1d52c9002af2925e0b6979bbe8d62d42d4657ebff94001a79e1780",
+        "396e35c6a935b007562f1a2238707a98210b4128103e9f2e0af5819af0efa952",
+    ]

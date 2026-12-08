@@ -20,6 +20,8 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 MAX_JSON_BYTES = 1_048_576
+MANAGER_ROUTING_CONTRACT = "IRONMAN_MANAGER_ROUTING_CATALOG_V1"
+ROUTING_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,119}")
 
 
 class ModelUnavailable(Exception):
@@ -123,9 +125,11 @@ def freeze_request(request: InferenceRequest) -> bytes:
     _reject_refs(schema)
     Draft202012Validator.check_schema(schema)
     # Reject malformed evidence before durable admission, not after a model call.
-    _manager_evidence(InferenceRequest(
+    frozen_request = InferenceRequest(
         frozen["request_id"], frozen["agent_ref"], frozen["classification"], frozen["payload"], schema,
-    ))
+    )
+    _manager_evidence(frozen_request)
+    _manager_routing_catalog(frozen_request)
     return raw
 
 
@@ -167,6 +171,87 @@ def _manager_evidence(request: InferenceRequest) -> set[str] | None:
     return refs
 
 
+def _manager_routing_catalog(request: InferenceRequest) -> dict[str, dict[str, Any]] | None:
+    """Validate a host-prepared inventory, never discover tools from model prose.
+
+    Classification and provenance remain the trusted host's responsibility.
+    The catalog is advisory input, not a capability grant or execution scope.
+    """
+    agent = request.payload.get("agent")
+    context = request.payload.get("context")
+    if re.fullmatch(r"manager@[1-9][0-9]*", request.agent_ref) is None:
+        return None
+    contract = agent.get("routing_contract") if type(agent) is dict else None
+    if contract is None:
+        if request.agent_ref == "manager@3" or (type(context) is dict and "routing_catalog" in context):
+            raise ValueError("MANAGER_ROUTING_CONTRACT_REQUIRED")
+        return None
+    if contract != MANAGER_ROUTING_CONTRACT:
+        raise ValueError("MANAGER_ROUTING_CONTRACT_INVALID")
+    allowed = _manager_evidence(request)
+    if (allowed is None or type(context) is not dict
+            or set(context) != {"request", "evidence", "routing_catalog"}
+            or type(context["request"]) is not str or not context["request"].strip()
+            or type(context["routing_catalog"]) is not list):
+        raise ValueError("MANAGER_ROUTING_CATALOG_INVALID")
+    catalog: dict[str, dict[str, Any]] = {}
+    for entry in context["routing_catalog"]:
+        if type(entry) is not dict or set(entry) != {"id", "kind", "evidence_refs"}:
+            raise ValueError("MANAGER_ROUTING_ENTRY_INVALID")
+        ident, kind, refs = entry["id"], entry["kind"], entry["evidence_refs"]
+        if (type(ident) is not str or ROUTING_ID.fullmatch(ident) is None or ident in catalog
+                or kind not in ("specialist", "procedure", "receipt")
+                or type(refs) is not list or not refs
+                or any(type(ref) is not str or ref not in allowed for ref in refs)
+                or len(set(refs)) != len(refs)
+                or (kind == "receipt" and ident not in refs)):
+            raise ValueError("MANAGER_ROUTING_ENTRY_INVALID")
+        catalog[ident] = entry
+    return catalog
+
+
+def _routing_schema(base: dict[str, Any], catalog: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Constrain generation without treating schema support as a security boundary."""
+    schema = _object(_canonical(base))
+    groups = {
+        "route": sorted(key for key, row in catalog.items() if row["kind"] in ("specialist", "procedure")),
+        "read_receipt": sorted(key for key, row in catalog.items() if row["kind"] == "receipt"),
+        "clarify": [None],
+        "escalate": [None],
+    }
+    schema["properties"]["action"]["enum"] = [action for action, ids in groups.items() if ids]
+    schema["properties"]["target_hint"]["enum"] = [None, *sorted(catalog)]
+    for action, ids in groups.items():
+        if ids:
+            schema.setdefault("allOf", []).append({
+                "if": {"properties": {"action": {"const": action}}},
+                "then": {"properties": {"target_hint": {"enum": ids}}},
+            })
+    return schema
+
+
+def _validate_catalog_proposal(request: InferenceRequest, proposal: dict[str, Any]) -> None:
+    catalog = _manager_routing_catalog(request)
+    if catalog is None:
+        return
+    action, target = proposal.get("action"), proposal.get("target_hint")
+    refs = proposal.get("evidence_refs")
+    if (proposal.get("schema") != "IRONMAN_MANAGER_PROPOSAL_V1"
+            or proposal.get("authority") != "ADVISORY_ONLY"
+            or "target_hint" not in proposal or type(refs) is not list):
+        raise InvalidModelOutput("MANAGER_ROUTING_PROPOSAL_INVALID")
+    if action in ("clarify", "escalate"):
+        if target is not None or (action == "clarify" and not proposal.get("questions")):
+            raise InvalidModelOutput("MANAGER_ROUTING_TARGET_FORBIDDEN")
+        return
+    if action not in ("route", "read_receipt") or type(target) is not str or target not in catalog:
+        raise InvalidModelOutput("MANAGER_ROUTING_TARGET_UNKNOWN")
+    entry = catalog[target]
+    if (entry["kind"] not in (("specialist", "procedure") if action == "route" else ("receipt",))
+            or not set(entry["evidence_refs"]) <= set(refs)):
+        raise InvalidModelOutput("MANAGER_ROUTING_TARGET_UNBOUND")
+
+
 def validate_proposal(raw_request: bytes, raw_response: bytes) -> dict[str, Any]:
     """Validate against the frozen schema and the supplied evidence references."""
     proposal = _object(raw_response)
@@ -181,6 +266,7 @@ def validate_proposal(raw_request: bytes, raw_response: bytes) -> dict[str, Any]
                 or len(set(refs)) != len(refs)
                 or (proposal.get("action") == "read_receipt" and proposal.get("target_hint") not in refs)):
             raise InvalidModelOutput("MANAGER_EVIDENCE_UNBOUND")
+    _validate_catalog_proposal(request, proposal)
     return proposal
 
 
@@ -243,7 +329,13 @@ def prepare_agent_request(
         "context": context,
         "authority": "ADVISORY_ONLY",
     }
-    return InferenceRequest(request_id, agent_ref, classification, payload, schema)
+    if "routing_contract" in agent:
+        payload["agent"]["routing_contract"] = agent["routing_contract"]
+    request = InferenceRequest(request_id, agent_ref, classification, payload, schema)
+    catalog = _manager_routing_catalog(request)
+    if catalog is not None:
+        request = InferenceRequest(request_id, agent_ref, classification, payload, _routing_schema(schema, catalog))
+    return request
 
 
 MODEL_SHA256 = re.compile(r"[a-f0-9]{64}")

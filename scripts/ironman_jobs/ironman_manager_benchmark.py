@@ -27,6 +27,7 @@ MANIFEST_NAME = "ironman_manager_synthetic_benchmark_v1.json"
 BENCHMARK_SUITES = {
     "baseline-v1": MANIFEST_NAME,
     "holdout-v1": "ironman_manager_synthetic_benchmark_holdout_v1.json",
+    "catalog-v1": "ironman_manager_synthetic_benchmark_catalog_v1.json",
 }
 
 
@@ -47,7 +48,10 @@ def load_cases(data_dir: Path, *, suite: str = "baseline-v1") -> tuple[str, list
                 "MANAGER_CASE_ID_INVALID")
         seen.add(key)
         context, expected = case["context"], case["expected"]
-        require(type(context) is dict and set(context) == {"request", "evidence"}
+        context_fields = {"request", "evidence"}
+        if suite == "catalog-v1":
+            context_fields.add("routing_catalog")
+        require(type(context) is dict and set(context) == context_fields
                 and type(context["request"]) is str and bool(context["request"].strip())
                 and type(context["evidence"]) is list, "MANAGER_CONTEXT_INVALID")
         refs = set()
