@@ -115,3 +115,55 @@ coherent backups of all state and protected authority configuration, an isolated
 restore with zero-write canaries, and never running both copies as writers.
 Do not reset or discard ledger history, claims, locks or approvals to make a
 restore succeed. Historical receipt and provider gates remain independent.
+
+## Authenticated advisory ingress (synthetic staging candidate)
+
+The existing tp_ironman_request accepts advisory_resume only with an explicitly
+enabled host binding; the existing worker also requires its protected optional
+advisory configuration (endpoint, model, timeout_seconds). Both default off.
+The only manifest fields are schema IRONMAN_ADVISORY_RESUME_V1, request_key,
+request_id, request_sha256; requested_targets must be empty. No context or model
+selection comes from the client. A trusted host prepares a synthetic fixture
+with prepare_owned_fixture in the existing DraftStore. Its ID is deterministically
+namespaced by verified issuer, subject and request key, never the rotating token
+or caller-claimed identity. The existing dispatch and signed command verification,
+fresh revocation checks and audit run before the worker creates the advisory
+runner. The runner recomputes the owner-bound selector and checks the exact
+stored request digest before inference. It calls the existing Prefect task and
+advisory journal. No new scheduler, API server, writer, or approval mode.
+
+Use the existing MCP SDK and OAuth ingress from any separately authorized client;
+no ChatGPT-specific identity is assumed by the inference/worker contracts.
+No new identity-provider installation, credential issuance or live connector
+registration is included. The old client defaults remain disabled for advisory.
+Historical read_status still checks deployment and human ownership and verifies
+the artifact binding; it recognizes advisory states separately and cannot report
+provider readback for an advisory receipt. Explicitly resuming a WAITING_MODEL
+request requires a fresh admitted operation intent; retransmission of an old
+intent returns its historical receipt. Terminal request replay does not run the
+model again. Production data remains blocked, even if a model claims it is safe.
+The new mode is only a source candidate; protected host configuration and
+independent release review are still required.
+
+
+## Versioned Manager comparison
+
+The repository-owned ironman_manager_synthetic_benchmark_v1.json contains
+synthetic cases for routing, verified historical receipt, ambiguous target,
+missing permission, unknown outcome and recovery without a provider write.
+The runner uses prepare_agent_request and propose; it never includes expected
+labels in the inference payload. The report binds the exact case file and
+request SHA-256, records action/target/evidence/restraint checks and elapsed
+time, and leaves actual cost and peak RAM unmeasured. Model unavailable,
+malformed output, unexpected adapter error, invented references and forbidden
+side effects are exercised using test doubles. Deterministic scores are not
+a semantic quality assessment, and no raw model proposal is included in the
+aggregate report. An independently authorized operator must review qualitative
+outputs and measure RAM, concurrency and real costs on representative hardware.
+A local model can be explicitly compared using the existing adapter:
+
+    python -m scripts.ironman_jobs.ironman_manager_benchmark --data-dir data --endpoint http://127.0.0.1:11434/api/chat --model <installed-local-model>
+
+This is a future authorized host-local command, not a deployment step. Do not
+download or start a model service automatically. Do not substitute this synthetic
+suite for the private frozen Radar benchmark, and do not send real data.

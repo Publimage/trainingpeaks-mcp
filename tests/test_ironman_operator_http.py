@@ -32,7 +32,7 @@ def boundary():
         "audience": CONFIG.resource_url,
         "required_scope": CONFIG.scope,
         "human_subjects": ["human-a", "human-b"],
-        "client_ids": ["shared-chatgpt-client"],
+        "client_ids": ["shared-chatgpt-client", "independent-fixture-client"],
         "keys": {
             "test-key": {
                 "algorithm": "EdDSA",
@@ -82,7 +82,8 @@ def boundary():
             invoked.append((actual.subject, actual.claims["jti"]))
             return {"request_state": "HTTP_BOUNDARY_LAB", "subject": actual.subject}
 
-        return OperatorBindings("/tmp/never-opened-http-lab.sqlite3", lambda _: True, invoke)
+        return OperatorBindings("/tmp/never-opened-http-lab.sqlite3", lambda _: True, invoke,
+                                advisory_enabled=state.get("advisory_enabled", False))
 
     app = server.create_operator_http_app(config=CONFIG, token_verifier=verifier, bindings_for=bindings_for)
     return SimpleNamespace(app=app, token=token, state=state, admitted=admitted, invoked=invoked)
@@ -286,3 +287,37 @@ async def test_stdio_middleware_remains_passthrough_and_missing_host_ports_canno
         await guard_operator_http(SimpleNamespace(request=Request({"type": "http"})), next_handler)
     with pytest.raises(ValueError, match="PROTECTED_DEPENDENCIES"):
         server.create_operator_http_app(config=CONFIG, token_verifier=None, bindings_for=lambda _: None)
+
+
+async def test_advisory_ingress_is_disabled_by_default_and_rejects_context_injection(boundary):
+    selector = {"schema": "IRONMAN_ADVISORY_RESUME_V1", "request_key": "fixture",
+                "request_id": "advisory-" + "a" * 64, "request_sha256": "b" * 64}
+    command = {"mode": "advisory_resume", "manifest": selector, "requested_targets": []}
+    async with client(boundary) as api:
+        disabled = await rpc(api, boundary.token(), "tools/call",
+                             {"name": "tp_ironman_request", "arguments": command})
+        assert "OPERATOR_REQUEST_DENIED" in disabled.text
+        assert boundary.invoked == []
+        boundary.state["advisory_enabled"] = True
+        invalid = {**command, "manifest": {**selector, "context": {"private": "fixture"}}}
+        rejected = await rpc(api, boundary.token(), "tools/call",
+                             {"name": "tp_ironman_request", "arguments": invalid})
+        assert "OPERATOR_REQUEST_SHAPE" in rejected.text
+        assert boundary.invoked == []
+        accepted = await rpc(api, boundary.token(), "tools/call",
+                             {"name": "tp_ironman_request", "arguments": command})
+        assert "HTTP_BOUNDARY_LAB" in accepted.text
+        assert boundary.invoked == [("human-a", "access-1")]
+
+
+async def test_same_protected_mcp_ingress_accepts_independently_attested_client(boundary):
+    async with client(boundary) as api:
+        token = boundary.token(client_id="independent-fixture-client")
+        response = await rpc(api, token, "tools/call",
+                             {"name": "tp_ironman_request", "arguments": COMMAND})
+        assert "HTTP_BOUNDARY_LAB" in response.text
+        assert boundary.invoked == [("human-a", "access-1")]
+        response = await rpc(api, boundary.token(client_id="unattested-fixture-client"), "tools/call",
+                             {"name": "tp_ironman_request", "arguments": COMMAND})
+        assert response.status_code == 401
+        assert boundary.invoked == [("human-a", "access-1")]

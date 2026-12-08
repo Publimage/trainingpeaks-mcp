@@ -40,7 +40,7 @@ def test_worker_domain_envelope_preserves_preview_without_privileged_parameters(
             validate_worker_command({**command, **injection})
 
 
-async def start_process_lab(tmp_path):
+async def start_process_lab(tmp_path, *, advisory=None):
     repo = Path(__file__).parents[1]
     home = tmp_path / "lab"
     home.mkdir(mode=0o700)
@@ -64,21 +64,27 @@ async def start_process_lab(tmp_path):
     with sqlite3.connect(home / "provider.sqlite3") as db:
         db.executescript("CREATE TABLE object(payload TEXT); CREATE TABLE writes(pid INTEGER);")
         db.execute("INSERT INTO object VALUES (?)", (json.dumps(workout(101)),))
-    pool = "ironman-prefect-staging-process"
+    pool = "ironman-prefect-staging-process" if advisory is None else "ironman-advisory-synthetic-process"
     async with get_client() as api:
         await api.create_work_pool(WorkPoolCreate(name=pool, type="process"))
-    deployment = await unified_changeset_flow.to_deployment(name="scoped-plan-preview-once", work_pool_name=pool)
+    deployment = await unified_changeset_flow.to_deployment(
+        name="scoped-plan-preview-once" if advisory is None else "advisory-synthetic-once",
+        work_pool_name=pool,
+    )
     deployment_id = await deployment.apply()
     async with get_client() as api:
         await api.update_deployment(deployment_id, DeploymentUpdate(pull_steps=[
             {"prefect.deployments.steps.set_working_directory": {"directory": str(repo)}}]))
     private("deployment.id", str(deployment_id))
+    private("pool.name", pool)
     worker_config = {"deployment_id": str(deployment_id), "flow_sha256": hashlib.sha256(
         (repo / "scripts/ironman_jobs/ironman_unified_prefect_flow.py").read_bytes()).hexdigest(),
         "draft_store": str(home / "drafts.sqlite3"), "ledger_path": str(home / "execution.sqlite3"),
         "trust_config": str(home / "trust.json"), "assertion_directory": str(home / "assertions"),
         "read_transport": "local", "revocation_max_age_seconds": 300,
         "enabled_write_kinds": ["plan.workout.patch"]}
+    if advisory is not None:
+        worker_config["advisory"] = advisory
     private("worker.json", json.dumps(worker_config))
     env = dict(os.environ, PREFECT_API_URL=str(PREFECT_API_URL.value()), IRONMAN_LAB_HOME=str(home),
                PREFECT_WORKER_QUERY_SECONDS="1", PREFECT_WORKER_PREFETCH_SECONDS="1",
@@ -100,7 +106,7 @@ async def start_process_lab(tmp_path):
     log = (home / "worker.log").open("w")
     process = subprocess.Popen([sys.executable, "-c",
         "import asyncio; from prefect.workers.process import ProcessWorker; "
-        "asyncio.run(ProcessWorker(work_pool_name='ironman-prefect-staging-process').start())"],
+        f"asyncio.run(ProcessWorker(work_pool_name={pool!r}).start())"],
         cwd=repo, env=worker_env, stdout=log, stderr=subprocess.STDOUT)
     from types import SimpleNamespace
     return SimpleNamespace(repo=repo, home=home, key=key, config=config, private=private,
@@ -209,3 +215,116 @@ async def test_separate_mcp_and_prefect_worker_restore_trusted_context(prefect_r
         print("MULTIPROCESS_PASS: distinct MCP/worker/flow PIDs; one synthetic PUT; six worker admission denials")
     finally:
         stop_process_lab(lab)
+
+
+async def test_advisory_same_worker_same_identity_and_recovery_without_provider_writes(prefect_runtime, tmp_path):
+    """Actual existing MCP -> signed dispatch -> Prefect process -> loopback test double."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from scripts.ironman_jobs.ironman_advisory_operator import prepare_owned_fixture
+    from scripts.ironman_jobs.ironman_dynamic_request_store import DraftStore
+
+    calls = []
+    available = threading.Event()
+    proposal = {"schema": "IRONMAN_MANAGER_PROPOSAL_V1", "authority": "ADVISORY_ONLY",
+                "action": "clarify", "target_hint": None, "evidence_refs": [],
+                "rationale": "Synthetic ambiguous request", "uncertainty": "No target",
+                "questions": ["Which synthetic target?"]}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append((self.path, json.loads(raw)))
+            if not available.is_set():
+                self.send_error(503)
+                return
+            body = json.dumps({"done": True, "done_reason": "stop",
+                               "message": {"role": "assistant", "content": json.dumps(proposal)}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    endpoint = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    thread.start()
+    lab = None
+    try:
+        lab = await start_process_lab(tmp_path, advisory={
+            "endpoint": f"http://127.0.0.1:{endpoint.server_port}/api/chat",
+            "model": "fixture-local", "timeout_seconds": 10,
+        })
+        store = DraftStore(lab.home / "drafts.sqlite3")
+        try:
+            selector = prepare_owned_fixture(store, data_dir=lab.repo / "data",
+                issuer=lab.config["issuer"], subject="test-user", request_key="advisory-fixture",
+                context={"request": "synthetic ambiguous target"})
+            foreign = prepare_owned_fixture(store, data_dir=lab.repo / "data",
+                issuer=lab.config["issuer"], subject="other-user", request_key="advisory-fixture",
+                context={"request": "other synthetic fixture"})
+        finally:
+            store.close()
+
+        async def call(client, manifest, *, mode="advisory_resume", intent=None):
+            command = {"mode": mode, "manifest": manifest, "requested_targets": []}
+            now = int(time.time())
+            proof = {"iss": lab.config["issuer"], "aud": lab.config["audience"],
+                "scope": lab.config["required_scope"], "sub": "test-user", "jti": "ingress",
+                "run_id": intent or str(uuid4()), "iat": now - 1, "nbf": now - 1,
+                "exp": now + 600, "command_sha256": digest(command)}
+            lab.private("ingress.jwt", signed(lab.key, proof))
+            result = await client.call_tool("tp_ironman_request", command)
+            return json.loads(result.content[0].text)
+
+        transport = stdio_client(StdioServerParameters(command=sys.executable,
+            args=["-c", "from worker_process_fixture import run_mcp; run_mcp()"], env=lab.env, cwd=lab.repo))
+        async with Client(transport, read_timeout_seconds=120) as client:
+            # Unknown owner is rejected before contacting the local model.
+            assert (await call(client, foreign))["isError"]
+            assert not calls
+            # A stale/mismatched assertion cannot reach the journal or model.
+            lab.private("control.json", json.dumps({"wrong_command": True}))
+            assert (await call(client, selector))["isError"]
+            assert not calls
+            lab.private("control.json", "{}")
+            intent = str(uuid4())
+            waiting = await call(client, selector, intent=intent)
+            assert waiting["request_state"] == "WAITING_MODEL", waiting
+            assert waiting["provider_writes"] == 0 and not waiting["execution_authorized"]
+            assert len(calls) == 1
+            available.set()
+            historical = await call(client, selector, intent=intent)
+            assert historical["request_state"] == "DISPATCH_RESULT_REUSED"
+            assert historical["historical_result"]["state"] == "WAITING_MODEL"
+            assert len(calls) == 1
+            status = await call(client, {"flow_run_id": historical["flow_run_id"]}, mode="read_status")
+            assert status["request_state"] == "WAITING_MODEL" and status["receipt_verified"]
+            assert not status["provider_readback_verified"]
+            done = await call(client, selector)
+            assert done["request_state"] == "PROPOSAL_READY" and done["attempt"] == 2, done
+            assert done["proposal"] == proposal and done["request_sha256"] == selector["request_sha256"]
+            assert len(calls) == 2
+            replay = await call(client, selector)
+            assert replay["request_state"] == "PROPOSAL_READY" and replay["reused"]
+            assert len(calls) == 2
+            assert all(path == "/api/chat" and body["model"] == "fixture-local" and "tools" not in body
+                       for path, body in calls)
+        with sqlite3.connect(lab.home / "provider.sqlite3") as db:
+            assert db.execute("SELECT COUNT(*) FROM writes").fetchone()[0] == 0
+        with sqlite3.connect(lab.home / "drafts.sqlite3") as db:
+            assert db.execute("SELECT COUNT(*) FROM preview_approvals").fetchone()[0] == 0
+            assert db.execute("SELECT state FROM advisory_inference_attempts_v1 ORDER BY attempt").fetchall() == [
+                ("WAITING_MODEL",), ("PROPOSAL_READY",)]
+        with sqlite3.connect(lab.home / "execution.sqlite3") as db:
+            assert db.execute("SELECT COUNT(*) FROM change_events").fetchone()[0] == 0
+    finally:
+        if lab is not None:
+            stop_process_lab(lab)
+        endpoint.shutdown()
+        endpoint.server_close()
+        thread.join(timeout=5)

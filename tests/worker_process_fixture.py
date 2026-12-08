@@ -130,8 +130,11 @@ def run_mcp():
     provision = make_invocation_issuer(config, key)
 
     deployment = (home / "deployment.id").read_text().strip()
-    launcher = PrefectProcessLauncher(deployment, provision, resolve_identity=resolve_identity, timeout=90)
-    bindings = OperatorBindings(str(home / "execution.sqlite3"), admit, launcher)
+    launcher = PrefectProcessLauncher(deployment, provision, resolve_identity=resolve_identity, timeout=90,
+        work_pool_name=read_host_file(home / "pool.name", 256).decode().strip())
+    worker_config = json.loads(read_host_file(home / "worker.json", 65536))
+    bindings = OperatorBindings(str(home / "execution.sqlite3"), admit, launcher,
+        advisory_enabled="advisory" in worker_config, read_flow_status=launcher.read_flow_status)
     with bind_operator_runtime(bindings):
         run_server()
 

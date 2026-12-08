@@ -229,6 +229,11 @@ class PrefectProcessLauncher:
                 return outcome
             result = receipt["result"]
             state = result.get("request_state")
+            if run.parameters.get("mode") == "advisory_resume":
+                # _receipt has checked the exact advisory binding, not provider state.
+                outcome.update(request_state=result["state"], receipt_sha256=digest(receipt),
+                               receipt_verified=True, provider_readback_verified=False)
+                return outcome
             if state in ("WORK_COMPLETE", "PREVIEW_ONLY", "ACTION_INCOMPLETE"):
                 outcome["request_state"] = state
             outcome.update(
@@ -270,6 +275,8 @@ class PrefectProcessLauncher:
                         "new_execution": False,
                         "provider_retry_allowed": False,
                     }
+                if command.get("mode") == "advisory_resume":
+                    return {**receipt["result"], "flow_run_id": str(flow_id)}
                 return receipt["result"]
             if time.monotonic() >= deadline:
                 break
@@ -306,4 +313,8 @@ class PrefectProcessLauncher:
             and type(receipt.get("result")) is dict,
             "WORKER_RECEIPT_BINDING_MISMATCH",
         )
+        if command.get("mode") == "advisory_resume":
+            from scripts.ironman_jobs.ironman_advisory_operator import validate_advisory_result
+
+            validate_advisory_result(command["manifest"], receipt["result"], published=True)
         return receipt

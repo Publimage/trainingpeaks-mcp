@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -19,8 +20,25 @@ from uuid import UUID
 
 from tp_mcp.client.context import athlete_override
 
+ADVISORY_MODE = "advisory_resume"
 MODES = ("prepare", "preview_draft", "resume_preview", "approve_preview",
-         "bind_execution", "revoke_approval", "execute_bound", "recover_worker", "read_status")
+         "bind_execution", "revoke_approval", "execute_bound", "recover_worker", "read_status", ADVISORY_MODE)
+
+
+def valid_advisory_manifest(manifest: object, requested_targets: object) -> bool:
+    """Only an existing server-prepared advisory selector can cross ingress."""
+    return (
+        type(manifest) is dict
+        and set(manifest) == {"schema", "request_key", "request_id", "request_sha256"}
+        and manifest.get("schema") == "IRONMAN_ADVISORY_RESUME_V1"
+        and type(manifest.get("request_key")) is str
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{2,119}", manifest["request_key"]) is not None
+        and type(manifest.get("request_id")) is str
+        and re.fullmatch(r"advisory-[a-f0-9]{64}", manifest["request_id"]) is not None
+        and type(manifest.get("request_sha256")) is str
+        and re.fullmatch(r"[a-f0-9]{64}", manifest["request_sha256"]) is not None
+        and type(requested_targets) is list and not requested_targets
+    )
 
 
 @dataclass(frozen=True)
@@ -40,10 +58,15 @@ class OperatorBindings:
     on_flow_start: Callable[[str, dict[str, Any]], None] | None = None
     revocation_max_age_seconds: int | None = None
     read_flow_status: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    advisory_enabled: bool = False
+    run_advisory: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if (not Path(self.ledger_path).is_absolute() or not callable(self.authorize_request)
-                or not callable(self.invoke_flow)):
+                or not callable(self.invoke_flow)
+                or type(self.advisory_enabled) is not bool
+                or (self.run_advisory is not None and
+                    (not self.advisory_enabled or not callable(self.run_advisory)))):
             raise ValueError("OPERATOR_HOST_CONFIGURATION_INVALID")
         object.__setattr__(self, "writers", MappingProxyType(dict(self.writers)))
         object.__setattr__(self, "enabled_write_kinds", frozenset(self.enabled_write_kinds))
@@ -89,6 +112,11 @@ async def dispatch_operator_request(command: dict[str, Any]) -> dict[str, Any]:
     try:
         bindings = current_bindings(required=True)
         assert bindings is not None
+        if command["mode"] == ADVISORY_MODE:
+            if not bindings.advisory_enabled:
+                raise PermissionError("ADVISORY_DISABLED")
+            if not valid_advisory_manifest(command["manifest"], command["requested_targets"]):
+                return {"isError": True, "error_code": "OPERATOR_REQUEST_SHAPE"}
         raw = json.dumps(command, allow_nan=False)
         if len(raw.encode()) > 2_000_000:
             return {"isError": True, "error_code": "OPERATOR_REQUEST_TOO_LARGE"}

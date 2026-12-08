@@ -205,7 +205,8 @@ class AdvisoryInferenceJournal:
             return {**self._view(request_id, sha, "BUSY", code="ADVISORY_WORKER_ACTIVE"), "reused": False}
 
 
-def create_advisory_task(*, draft_store_path: Path, adapter: InferenceAdapter, model_ref: str):
+def create_advisory_task(*, draft_store_path: Path, adapter: InferenceAdapter, model_ref: str,
+                         expected_request_sha256: str | None = None):
     """Trusted host composition for an existing Prefect flow, not remote ingress.
 
     Only the request ID is a task parameter. Adapter and path are host-bound.
@@ -228,7 +229,11 @@ def create_advisory_task(*, draft_store_path: Path, adapter: InferenceAdapter, m
         store = DraftStore(path)
         try:
             anchor.verify()
-            return AdvisoryInferenceJournal(store).resume(request_id, adapter=adapter, model_ref=model_ref)
+            journal = AdvisoryInferenceJournal(store)
+            if expected_request_sha256 is not None:
+                require(journal.status(request_id)["request_sha256"] == expected_request_sha256,
+                        "ADVISORY_REQUEST_DIGEST_MISMATCH")
+            return journal.resume(request_id, adapter=adapter, model_ref=model_ref)
         finally:
             store.close()
 

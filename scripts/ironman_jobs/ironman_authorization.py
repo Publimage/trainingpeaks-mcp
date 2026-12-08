@@ -465,7 +465,7 @@ class HostReviewAuthority:
                 0 <= self.clock() - checkpoint[0] <= self.revocation_max_age_seconds,
                 "REVOCATIONS_MISSING_OR_STALE")
 
-    def authorize_invocation(self, command: dict, *, expected_identity: tuple[str, str] | None = None) -> None:
+    def authorize_invocation(self, command: dict, *, expected_identity: tuple[str, str] | None = None) -> Principal:
         """Worker admission before draft/provider IO, bound to the signed command."""
         require(self.revocation_max_age_seconds is not None, "REVOCATION_FRESHNESS_POLICY_REQUIRED")
         store = self._store()
@@ -488,6 +488,8 @@ class HostReviewAuthority:
                             command, error is None, "INVOCATION_DENIED" if error else "INVOCATION_ADMITTED")
             if error is not None:
                 raise error
+            assert principal is not None
+            return principal
         finally:
             store.close()
 
