@@ -254,3 +254,24 @@ receipt digests on the relocated instance before admitting any new writes.
 - Separate approval and independent code/security review of the pinned release;
   no changes to V2 or its rollout. Only then a bounded synthetic canary using
   the reviewed local runtime, followed by quality and resource measurements.
+
+
+## Model comparison after the first real synthetic run
+
+Keep the original manager@1 definition and the frozen V1 manifest/scorer.
+manager@2 is a candidate instruction revision, not a deployed agent or a
+different permission set. It explains the action vocabulary and exact target
+identifier/null contract, distinguishes ambiguity from authorization escalation,
+and retains the same output schema, evidence checks, source and capability
+boundaries. The report records the selected agent_ref; the request hashes
+change because the instruction version changes. Use --agent-ref manager@2
+explicitly for the comparison; omission preserves manager@1. --progress
+emits only synthetic case IDs/status and elapsed time to stderr while the
+report remains JSON on stdout. No answer labels are sent to the adapter.
+
+Re-run the unchanged six cases with the same model digest, daemon and
+hardware; compare results as a new candidate experiment rather than erasing
+the baseline. These observed cases informed the instruction revision and
+therefore are not an independent holdout. New held-out cases, independent
+qualitative review, egress proof, resource measures and release gates are
+required before production; a 6/6 deterministic pass alone is not sufficient.

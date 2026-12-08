@@ -96,3 +96,20 @@ def test_malformed_evidence_stops_before_adapter():
     adapter = Fake(b'{}')
     assert propose(req, adapter).status == "BLOCKED_POLICY"
     assert adapter.calls == 0
+
+
+@pytest.mark.parametrize("agent_ref", ["manager@1", "manager@2"])
+def test_registry_agent_identity_mismatch_blocks_before_inference(agent_ref):
+    from dataclasses import replace
+    from scripts.ironman_jobs.ironman_model_inference import prepare_agent_request, propose
+
+    req = prepare_agent_request(data_dir=Path("data"), request_id="fixture-agent-binding",
+                                agent_ref=agent_ref, classification="SYNTHETIC",
+                                context={"request": "fixture", "evidence": []})
+    wrong = replace(req, payload={**req.payload, "agent": {**req.payload["agent"], "agent_ref": "other@1"}})
+
+    class MustNotCall:
+        def complete(self, **kwargs):
+            raise AssertionError("invalid binding reached model")
+
+    assert propose(wrong, MustNotCall()).status == "BLOCKED_POLICY"

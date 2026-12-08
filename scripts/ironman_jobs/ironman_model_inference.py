@@ -146,8 +146,14 @@ def _manager_evidence(request: InferenceRequest) -> set[str] | None:
     # Applies to the versioned Manager contract, not arbitrary synthetic schemas
     # or the historical Radar review protocol.
     agent = request.payload.get("agent")
-    if request.agent_ref != "manager@1" or type(agent) is not dict or agent.get("agent_ref") != "manager@1":
+    if re.fullmatch(r"manager@[1-9][0-9]*", request.agent_ref) is None:
         return None
+    # Keep the original generic synthetic @1 fixtures compatible. All versioned
+    # registry-backed Manager requests, including newer versions, bind evidence.
+    if request.agent_ref == "manager@1" and agent is None:
+        return None
+    if type(agent) is not dict or agent.get("agent_ref") != request.agent_ref:
+        raise ValueError("MANAGER_AGENT_BINDING_INVALID")
     context = request.payload.get("context")
     if type(context) is not dict or type(context.get("evidence", [])) is not list:
         raise ValueError("MANAGER_EVIDENCE_INVALID")
