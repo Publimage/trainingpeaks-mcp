@@ -34,11 +34,12 @@ concurrency or server migration is claimed.
 Run from repository root in the existing dev environment (Prefect supplies jsonschema; explicitly pin that dependency for a future standalone runtime):
     python -m pytest -q tests/test_ironman_model_inference.py tests/test_ironman_advisory_journal.py
 
-Next acceptance: independent CI on this isolated branch; recover historical tests
-with synthetic identities only; audit the private frozen AI-3/AI-4 manifest in its
-existing staging location using an authorized read-only path; wire the boundary
-to existing durable request state; run a local model benchmark on representative
-hardware only after approval and privacy review. Keep PR60 and V2 independent.
+Next acceptance: independent CI of the durable advisory increment on this isolated
+branch, including the recovered synthetic tests and the existing Prefect runtime
+harness; then verify the private frozen AI-3/AI-4 manifest in its existing staging
+location using an authorized read-only path, review production ingress/receipt
+integration and run a local model benchmark on representative hardware only
+after approval and privacy review. Keep PR60 and V2 independent.
 
 ## Durable advisory checkpoint (synthetic only)
 
@@ -66,3 +67,8 @@ own integration tests. A full benchmark remains outstanding.
 
 Historical tests are recovered with synthetic identities, not the old private
 benchmark fixtures. The original source/schema blobs are not modified.
+
+The existing Prefect runtime test module exercises the host-bound task using its
+local test harness and synthetic provider; while the model is unavailable, the
+ordinary ChangeSet preview proceeds. The same advisory request is then resumed
+and replayed without another model call. No production worker is changed.

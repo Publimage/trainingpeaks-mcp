@@ -7,7 +7,7 @@ from threading import Event
 import pytest
 
 from scripts.ironman_jobs.ironman_advisory_journal import AdvisoryInferenceJournal, create_advisory_task
-from scripts.ironman_jobs.ironman_dynamic_request_store import DraftStop, DraftStore, prepare_draft
+from scripts.ironman_jobs.ironman_dynamic_request_store import OWNER, DraftStop, DraftStore, prepare_draft
 from scripts.ironman_jobs.ironman_model_inference import InferenceRequest, ModelUnavailable
 
 
@@ -135,7 +135,7 @@ def test_live_attempt_not_duplicated_and_independent_draft_not_blocked(tmp_path)
                 assert model.calls == 0
                 draft = prepare_draft([{
                     "id": "test-item", "kind": "plan.workout.patch",
-                    "target": {"provider": "trainingpeaks", "owner_id": 2116886,
+                    "target": {"provider": "trainingpeaks", "owner_id": OWNER,
                                "container_kind": "training_plan", "container_id": 1, "resource_id": 2},
                     "depends_on": [], "before_sha256": "a" * 64, "payload": {"title": "Synthetic"},
                 }], request_key="independent-fixture")

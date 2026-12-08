@@ -135,7 +135,7 @@ def restore_request(raw: bytes) -> InferenceRequest:
 def validate_proposal(raw_request: bytes, raw_response: bytes) -> dict[str, Any]:
     """Validate response against the frozen schema, never an adapter-mutated copy."""
     proposal = _object(raw_response)
-    validator = Draft202012Validator(_object(raw_request)["output_schema"])
+    validator = Draft202012Validator(restore_request(raw_request).output_schema)
     if not validator.is_valid(proposal):
         raise InvalidModelOutput("OUTPUT_SCHEMA_INVALID")
     return proposal

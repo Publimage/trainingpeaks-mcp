@@ -151,16 +151,17 @@ def test_provider_payload_rejects_wrong_taxonomy_schema():
 
 def test_provider_payload_redacts_other_roster_identity_from_global_context():
     case = _case()
-    case["selective_context"]["excerpts"][0]["excerpt"] += "\nFixture Beta TrainingPeaks ID: 900000003"
+    case["selective_context"]["excerpts"][0]["excerpt"] += "\nSample Beta TrainingPeaks ID: 900000003"
     payload = build_provider_payload(
         case,
         output_schema={"type": "object"},
         behavior_taxonomy=_taxonomy(),
         additional_private_bindings=[
-            {"athlete_name": "Fixture Beta", "athlete_id": 900000003},
+            {"athlete_name": "Sample Beta", "athlete_id": 900000003},
         ],
     )
     text = json.dumps(payload, ensure_ascii=False).lower()
     assert "fixture" not in text
+    assert "sample" not in text
     assert "beta" not in text
     assert "900000003" not in text

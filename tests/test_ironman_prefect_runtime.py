@@ -282,3 +282,59 @@ def test_actual_prefect_recovery_persists_new_provider_denial(prefect_runtime, r
         assert ledger.db.execute("SELECT count(*) FROM resource_claims").fetchone() == (1,)
     finally:
         ledger.close()
+
+
+def test_advisory_resume_and_deterministic_preview_share_existing_prefect_runtime(prefect_runtime, runtime_operator):
+    """The host-bound task uses the existing local Prefect runtime, no deployment."""
+    from scripts.ironman_jobs.ironman_advisory_journal import AdvisoryInferenceJournal, create_advisory_task
+    from scripts.ironman_jobs.ironman_model_inference import InferenceRequest, ModelUnavailable
+
+    state = runtime_operator
+    request = InferenceRequest("fixture-advisory-prefect", "manager@1", "SYNTHETIC", {"request": "fixture"}, {
+        "type": "object", "additionalProperties": False, "required": ["action"],
+        "properties": {"action": {"enum": ["route", "clarify"]}},
+    })
+
+    class Model:
+        def __init__(self):
+            self.calls = 0
+            self.available = False
+
+        def complete(self, *, payload, output_schema):
+            self.calls += 1
+            if not self.available:
+                raise ModelUnavailable()
+            return b'{"action":"route"}'
+
+    store = DraftStore(state["store"])
+    try:
+        journal = AdvisoryInferenceJournal(store)
+        journal.prepare(request)
+    finally:
+        store.close()
+
+    model = Model()
+    resume_task = create_advisory_task(draft_store_path=state["store"], adapter=model, model_ref="fixture-local")
+
+    @flow(persist_result=False, log_prints=False)
+    def advisory_fixture_flow():
+        return resume_task(request.request_id)
+
+    waiting = advisory_fixture_flow()
+    assert waiting["state"] == "WAITING_MODEL" and model.calls == 1
+    assert waiting["provider_writes"] == 0 and not waiting["execution_authorized"]
+    # Existing ChangeSet preview proceeds independently while the AI is unavailable.
+    prepare_preview(state)
+    assert state["provider"].reads > 0 and state["provider"].writes == 0
+    assert not state["ledger"].exists()
+    model.available = True
+    resumed = advisory_fixture_flow()
+    assert resumed["state"] == "PROPOSAL_READY" and resumed["attempt"] == 2
+    assert resumed["request_sha256"] == waiting["request_sha256"]
+    assert advisory_fixture_flow()["reused"] and model.calls == 2
+    store = DraftStore(state["store"])
+    try:
+        assert store.get(state["request_id"])["state"] == "DRAFT_ONLY"
+        assert store.db.execute("SELECT COUNT(*) FROM preview_approvals").fetchone()[0] == 0
+    finally:
+        store.close()

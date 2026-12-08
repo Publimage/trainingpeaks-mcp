@@ -60,6 +60,7 @@ class AdvisoryInferenceJournal:
                 "ADVISORY_REQUEST_ID_INVALID")
 
     def prepare(self, request: InferenceRequest) -> dict[str, Any]:
+        require(not self.store.db.in_transaction, "ADVISORY_OUTER_TRANSACTION_FORBIDDEN")
         self._check_id(request.request_id)
         # Freeze and validate before SQLite sees any request payload.
         raw = freeze_request(request)
@@ -135,7 +136,7 @@ class AdvisoryInferenceJournal:
                     "ADVISORY_RECEIPT_CORRUPT")
             if proposal is not None:
                 validate_proposal(raw, _canonical(proposal))
-            require(receipt == self._view(request_id, sha, state, attempt, model_ref, CODES[state], proposal),
+            require(receipt_raw == _canonical(self._view(request_id, sha, state, attempt, model_ref, CODES[state], proposal)),
                     "ADVISORY_RECEIPT_CORRUPT")
         except Exception as exc:
             raise DraftStop("ADVISORY_RECEIPT_CORRUPT") from exc
@@ -212,16 +213,21 @@ def create_advisory_task(*, draft_store_path: Path, adapter: InferenceAdapter, m
     """
     from prefect import task
     from prefect.cache_policies import NO_CACHE
+    from scripts.ironman_jobs.ironman_local_state import LocalStateFile
 
     path = Path(draft_store_path)
     require(path.is_absolute() and path.is_file(), "ADVISORY_EXISTING_STORE_REQUIRED")
+    info = path.lstat()
+    anchor = LocalStateFile(path, (info.st_dev, info.st_ino))
+    anchor.verify()
 
     @task(name="ironman-advisory-inference", retries=0, persist_result=False,
           cache_policy=NO_CACHE, log_prints=False)
     def resume_request(request_id: str) -> dict[str, Any]:
-        require(path.is_file(), "ADVISORY_EXISTING_STORE_REQUIRED")
+        anchor.verify()
         store = DraftStore(path)
         try:
+            anchor.verify()
             return AdvisoryInferenceJournal(store).resume(request_id, adapter=adapter, model_ref=model_ref)
         finally:
             store.close()
