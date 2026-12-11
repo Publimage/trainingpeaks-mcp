@@ -35,8 +35,9 @@ jobs:
                -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=10
                ironman-stage-ops@104.248.20.80)
           "${cmd[@]}" status
+          "${cmd[@]}" receipt
           set +e
-          denied=$("${cmd[@]}" id 2>&1)
+          denied=$("${cmd[@]}" "receipt other" 2>&1)
           code=$?
           set -e
           test "$code" -eq 64
