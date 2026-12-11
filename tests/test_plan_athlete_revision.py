@@ -215,3 +215,38 @@ async def test_reconcile_committed_intent_when_source_advanced(provider):
     next_preview = await call()
     assert (await call(digest=next_preview["preview_digest"]))["provider_writes"] == 2
     assert len(p.target) == 2
+
+
+async def test_per_read_provider_metadata_does_not_change_the_reviewed_digest(provider):
+    p, _ = provider
+    p.source["101"]["title"] = "New prescription"
+    p.target["601"]["attachmentFileInfos"] = [{"fileId": 81, "fileName": "guide.pdf"}]
+    original = p.classic_target
+    reads = 0
+
+    async def rotating_read(athlete_id, target_id):
+        nonlocal reads
+        reads += 1
+        row = await original(athlete_id, target_id)
+        return {**row, "requestTime": reads, "fileUploadUrl": f"https://example.test/temporary/{reads}"}
+
+    p.classic_target = rotating_read
+    first = await call(101)
+    second = await call(101)
+    assert first["preview_digest"] == second["preview_digest"]
+    assert (await call(101, digest=first["preview_digest"]))["provider_writes"] == 1
+    assert (await call(101, digest=first["preview_digest"]))["provider_writes"] == 0
+    assert p.target["601"]["attachmentFileInfos"] == [{"fileId": 81, "fileName": "guide.pdf"}]
+    assert p.client._request.await_count == 1
+
+
+async def test_review_still_changes_for_a_real_attachment_edit(provider):
+    p, _ = provider
+    p.source["101"]["title"] = "New prescription"
+    preview = await call(101)
+    p.target["601"]["attachmentFileInfos"] = [{"fileId": 82}]
+    stopped = await call(101, digest=preview["preview_digest"])
+    assert stopped["error_code"] == "PREVIEW_CHANGED"
+    assert stopped["preview_digest"] != preview["preview_digest"]
+    assert stopped["source_revision_digest"] == preview["source_revision_digest"]
+    p.client._request.assert_not_awaited()
