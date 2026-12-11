@@ -1,0 +1,38 @@
+name: Prefect staging access check
+on:
+  push:
+    branches: [ops/ironman-prefect-staging-access]
+    paths: [.github/workflows/prefect-staging-access.yml, deploy/prefect-staging-access-check.json]
+permissions: {}
+concurrency: prefect-staging-access
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    environment: ironman-prefect-staging-access
+    timeout-minutes: 5
+    steps:
+      - name: Verify allowed status and denied command
+        env:
+          SSH_KEY: ${{ secrets.PREFECT_STAGING_SSH_KEY }}
+          SSH_HOST_KEY: ${{ vars.PREFECT_STAGING_HOST_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SSH_KEY"
+          test -n "$SSH_HOST_KEY"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_HOST_KEY" > "$ssh_dir/known_hosts"
+          cmd=(ssh -F /dev/null -T -i "$ssh_dir/key" -o BatchMode=yes
+               -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+               -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=10
+               ironman-stage-ops@104.248.20.80)
+          "${cmd[@]}" status
+          set +e
+          denied=$("${cmd[@]}" id 2>&1)
+          code=$?
+          set -e
+          test "$code" -eq 64
+          test "$denied" = 'Operation denied'
