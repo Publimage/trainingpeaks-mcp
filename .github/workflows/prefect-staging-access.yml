@@ -25,6 +25,11 @@ jobs:
           trap 'rm -rf -- "$ssh_dir"' EXIT
           printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
           printf '%s\n' "$SSH_HOST_KEY" > "$ssh_dir/known_hosts"
+          actual=$(ssh-keygen -lf "$ssh_dir/key" | awk '{print $2}')
+          test "$actual" = 'SHA256:IjCFongjhGPemwvu+O0MqsBlsr4hFPJvCZZpZvuuKp4' || {
+            echo 'The GitHub secret does not match the authorized staging key.' >&2
+            exit 65
+          }
           cmd=(ssh -F /dev/null -T -i "$ssh_dir/key" -o BatchMode=yes
                -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
                -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=10
