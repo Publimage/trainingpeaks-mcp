@@ -32,6 +32,21 @@ class ReadbackHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class ReadbackServer(ThreadingHTTPServer):
+    def __init__(self, address, context):
+        self.context = context
+        super().__init__(address, ReadbackHandler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        try:
+            connection.settimeout(4)
+            return self.context.wrap_socket(connection, server_side=True), address
+        except OSError:
+            connection.close()
+            raise
+
+
 def start():
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -39,7 +54,6 @@ def start():
     context.load_cert_chain(credentials / "n8n-readback.crt", credentials / "n8n-readback.key")
     context.load_verify_locations(cafile=credentials / "n8n-readback-client-ca.crt")
     context.verify_mode = ssl.CERT_REQUIRED
-    server = ThreadingHTTPServer((os.environ["IRONMAN_N8N_READBACK_BIND"], 8746), ReadbackHandler)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server = ReadbackServer((os.environ["IRONMAN_N8N_READBACK_BIND"], 8746), context)
     Thread(target=server.serve_forever, daemon=True).start()
     return server
