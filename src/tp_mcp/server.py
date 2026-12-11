@@ -148,6 +148,8 @@ from tp_mcp.tools import (
 )
 from tp_mcp.tools.classic_visibility import set_classic_visibility
 from tp_mcp.tools.zone_restore import tp_restore_zone_set
+from tp_mcp.tools.zone_lifecycle import tp_get_zone_snapshot, tp_manage_zone_set
+from tp_mcp.tools.test_threshold import tp_find_threshold_tests, tp_propose_test_threshold
 from tp_mcp.tools.events import EVENT_TYPES
 from tp_mcp.tools.plan_athlete_revision import tp_revise_transferred_classic_workouts
 from tp_mcp.tools.plan_library_revision import tp_revise_training_plan_library_workouts
@@ -1112,6 +1114,81 @@ TOOLS = [
                 "swim_threshold_pace": {"type": "string", "description": "e.g. '1:45/100m'"},
             },
             "required": [],
+        },
+    ),
+    Tool(
+        name="tp_manage_zone_set",
+        description=(
+            "Guarded lifecycle of one exact athlete zone group. Calculate/create/change method and threshold, "
+            "delete a non-default group, or restore a full saved group including method and anchors. "
+            "Native units W, bpm or m/s. Supply complete current metric array; preview first, "
+            "then execute with exact digest. Returns full rollback snapshots and verifies all zone arrays."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "metric": {"type": "string", "enum": ["power", "heartrate", "speed"]},
+                "workout_type_id": {"type": "integer", "minimum": 0},
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "expected_groups": {"type": "array", "items": {"type": "object"}},
+                "action": {"type": "string", "enum": ["calculate", "delete", "restore"]},
+                "calculation_method": {"type": "integer"},
+                "threshold": {"type": "number"},
+                "maximum_heart_rate": {"type": "integer"},
+                "resting_heart_rate": {"type": "integer"},
+                "distance": {"type": "integer"},
+                "restore_snapshot": {"type": "object"},
+                "restore_index": {"type": "integer"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_preview_digest": {"type": "string"},
+            },
+            "required": ["metric", "workout_type_id", "expected_athlete_id", "expected_groups", "action"],
+        },
+    ),
+    Tool(
+        name="tp_get_zone_snapshot",
+        description="Read a private rollback snapshot by its digest for the explicitly targeted athlete.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "snapshot_id": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "snapshot_id"],
+        },
+    ),
+    Tool(
+        name="tp_find_threshold_tests",
+        description="Read completed test candidates for the explicit athlete/date range. Title hints only; no writes.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer"},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "start_date", "end_date"],
+        },
+    ),
+    Tool(
+        name="tp_propose_test_threshold",
+        description=(
+            "Read actual FIT lap evidence for a completed test and calculate a field threshold proposal. "
+            "Explicit zero-based contiguous lap index groups required; review before any settings write. "
+            "No planned averages, unrelated peaks or automatic method selection. Read-only."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer"},
+                "workout_id": {"type": "string"},
+                "protocol": {"type": "string", "enum": [
+                    "bike_2x8", "bike_20", "run_5k", "swim_css", "swim_t1000", "swim_t1500", "swim_t2000"
+                ]},
+                "lap_groups": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                "file_id": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "workout_id", "protocol", "lap_groups"],
         },
     ),
     Tool(
@@ -2368,7 +2445,7 @@ for _tool in TOOLS:
 # ---------------------------------------------------------------------------
 
 _READ_ONLY_PREFIXES = ("tp_get_", "tp_list_", "tp_download_", "tp_search_", "tp_validate_", "tp_analyze_")
-_READ_ONLY_EXTRA = {"tp_auth_status"}
+_READ_ONLY_EXTRA = {"tp_auth_status", "tp_find_threshold_tests", "tp_propose_test_threshold"}
 
 # DestructiveHint covers deletion AND modification that overwrites existing
 # user data; the former may be irreversible, and the latter may lose an old
@@ -2405,6 +2482,7 @@ _DESTRUCTIVE_TOOLS = {
     "tp_update_nutrition",
     "tp_update_speed_zones",
     "tp_restore_zone_set",
+    "tp_manage_zone_set",
     "tp_update_strength_workout",
     "tp_update_workout",
 }
@@ -2938,6 +3016,27 @@ async def _h_update_speed(args):
     return await tp_update_speed_zones(
         run_threshold_pace=args.get("run_threshold_pace"),
         swim_threshold_pace=args.get("swim_threshold_pace"),
+    )
+
+@_handler("tp_manage_zone_set")
+async def _h_manage_zone_set(args):
+    return await tp_manage_zone_set(**{k: v for k, v in args.items() if k != "athlete"})
+
+@_handler("tp_get_zone_snapshot")
+async def _h_get_zone_snapshot(args):
+    return await tp_get_zone_snapshot(args["expected_athlete_id"], args["snapshot_id"])
+
+@_handler("tp_find_threshold_tests")
+async def _h_find_threshold_tests(args):
+    return await tp_find_threshold_tests(
+        args["expected_athlete_id"], args["start_date"], args["end_date"],
+    )
+
+@_handler("tp_propose_test_threshold")
+async def _h_propose_test_threshold(args):
+    return await tp_propose_test_threshold(
+        args["expected_athlete_id"], args["workout_id"], args["protocol"],
+        args["lap_groups"], args.get("file_id"),
     )
 
 @_handler("tp_restore_zone_set")
