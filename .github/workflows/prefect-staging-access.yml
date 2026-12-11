@@ -26,7 +26,7 @@ jobs:
           printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
           printf '%s\n' "$SSH_HOST_KEY" > "$ssh_dir/known_hosts"
           actual=$(ssh-keygen -lf "$ssh_dir/key" | awk '{print $2}')
-          test "$actual" = 'SHA256:IjCFongjhGPemwvu+O0MqsBlsr4hFPJvCZZpZvuuKp4' || {
+          test "$actual" = 'SHA256:FX2EVNqokPp2WVckyxSzxmYtEjaTefK0tkJnG2nc9ao' || {
             echo 'The GitHub secret does not match the authorized staging key.' >&2
             exit 65
           }
