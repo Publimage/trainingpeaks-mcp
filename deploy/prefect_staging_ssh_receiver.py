@@ -14,7 +14,28 @@ STATUS_UNITS = (
 
 
 def main():
-    if os.environ.get("SSH_ORIGINAL_COMMAND") != "status" or len(sys.argv) != 1:
+    command = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if len(sys.argv) == 1 and command == "receipt":
+        return subprocess.run(
+            [
+                "/opt/ironman-manager-staging/venv/bin/python",
+                "-B",
+                "/usr/local/libexec/ironman-prefect-staging-receipt.py",
+            ],
+            cwd="/",
+            env={
+                "PATH": "/usr/bin:/bin",
+                "LC_ALL": "C",
+                "HOME": "/var/lib/ironman-stage-ops",
+                "DO_NOT_TRACK": "1",
+                "PREFECT_API_URL": "http://127.0.0.1:4200/api",
+                "PYTHONPATH": "/opt/ironman-manager-staging/src-workos/src:/opt/ironman-manager-staging/src-workos",
+            },
+            check=False,
+            timeout=30,
+        ).returncode
+
+    if command != "status" or len(sys.argv) != 1:
         print("Operation denied", file=sys.stderr)
         return 64
 
