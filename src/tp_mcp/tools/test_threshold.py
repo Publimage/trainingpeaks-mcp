@@ -100,7 +100,9 @@ def _estimate(protocol: str, laps: list[Any], selections: list[list[int]]) -> di
             times = [x.get("total_elapsed_time") if isinstance(x, dict) else None for x in recovery]
             if not times or any(not _number(t) or float(t) <= 0 for t in times):
                 return _error("RECOVERY_NOT_VERIFIED", "Cannot verify recorded inter-test recovery.")
-            rest = sum(float(t) for t in times)
+            rest: float = 0.0
+            for recorded_time in times:
+                rest += float(recorded_time)
             if not 540 <= rest <= 660:
                 return _error("RECOVERY_NOT_VERIFIED", "Recorded recovery outside 9–11 min screening tolerance.")
         factor = 0.90 if count == 2 else 0.95
