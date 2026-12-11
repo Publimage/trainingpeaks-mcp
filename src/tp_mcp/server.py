@@ -147,6 +147,7 @@ from tp_mcp.tools import (
     tp_validate_structure,
 )
 from tp_mcp.tools.classic_visibility import set_classic_visibility
+from tp_mcp.tools.zone_restore import tp_restore_zone_set
 from tp_mcp.tools.events import EVENT_TYPES
 from tp_mcp.tools.plan_athlete_revision import tp_revise_transferred_classic_workouts
 from tp_mcp.tools.plan_library_revision import tp_revise_training_plan_library_workouts
@@ -1111,6 +1112,29 @@ TOOLS = [
                 "swim_threshold_pace": {"type": "string", "description": "e.g. '1:45/100m'"},
             },
             "required": [],
+        },
+    ),
+    Tool(
+        name="tp_restore_zone_set",
+        description=(
+            "Restore one existing athlete zone set from an exact prior snapshot, without "
+            "recalculating bands. Requires the explicit numeric athlete ID, current and "
+            "original snapshots. Preview by default; execute only with its exact digest. "
+            "Restores numerical threshold and bands only; other groups and method unchanged."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "metric": {"type": "string", "enum": ["power", "heartrate", "speed"]},
+                "workout_type_id": {"type": "integer", "minimum": 0},
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "expected_current": {"type": "object", "description": "Exact current group from settings"},
+                "restore_snapshot": {"type": "object", "description": "Exact saved prior group"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_preview_digest": {"type": "string", "description": "Required for execution"},
+            },
+            "required": ["metric", "workout_type_id", "expected_athlete_id",
+                         "expected_current", "restore_snapshot"],
         },
     ),
     Tool(
@@ -2380,6 +2404,7 @@ _DESTRUCTIVE_TOOLS = {
     "tp_update_note",
     "tp_update_nutrition",
     "tp_update_speed_zones",
+    "tp_restore_zone_set",
     "tp_update_strength_workout",
     "tp_update_workout",
 }
@@ -2913,6 +2938,16 @@ async def _h_update_speed(args):
     return await tp_update_speed_zones(
         run_threshold_pace=args.get("run_threshold_pace"),
         swim_threshold_pace=args.get("swim_threshold_pace"),
+    )
+
+@_handler("tp_restore_zone_set")
+async def _h_restore_zone_set(args):
+    return await tp_restore_zone_set(
+        metric=args["metric"], workout_type_id=args["workout_type_id"],
+        expected_athlete_id=args["expected_athlete_id"],
+        expected_current=args["expected_current"], restore_snapshot=args["restore_snapshot"],
+        dry_run=args.get("dry_run", True),
+        expected_preview_digest=args.get("expected_preview_digest"),
     )
 
 @_handler("tp_create_zones")
