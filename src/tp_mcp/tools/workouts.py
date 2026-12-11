@@ -244,6 +244,7 @@ async def tp_get_workouts(
                     "title": w.title,
                     "type": w.workout_status,
                     "sport": w.sport,
+                    "is_hidden": w.is_hidden,
                     "duration_planned": w.duration_planned,
                     "duration_actual": w.duration_actual,
                     "distance_planned_km": w.distance_planned / 1000 if w.distance_planned else None,
@@ -340,6 +341,7 @@ async def tp_get_workout(workout_id: str) -> dict[str, Any]:
                 "sport": workout.sport,
                 "workout_type": workout.workout_type,
                 "description": workout.description,
+                "is_hidden": workout.is_hidden,
                 # v6 fields not exposed by the parser model.
                 "rpe": raw_data.get("rpe"),
                 "feeling": raw_data.get("feeling"),
