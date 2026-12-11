@@ -146,6 +146,7 @@ from tp_mcp.tools import (
     tp_upload_workout_file,
     tp_validate_structure,
 )
+from tp_mcp.tools.classic_visibility import set_classic_visibility
 from tp_mcp.tools.events import EVENT_TYPES
 from tp_mcp.tools.plan_athlete_revision import tp_revise_transferred_classic_workouts
 from tp_mcp.tools.plan_library_revision import tp_revise_training_plan_library_workouts
@@ -313,12 +314,20 @@ TOOLS = [
         description=(
             "Update fields of an existing workout. Supports the same simplified "
             "interval structure format as tp_create_workout plus an optional native "
-            "structured_workout payload, then fetches existing, merges, and saves."
+            "structured_workout payload, then fetches existing, merges, and saves. "
+            "For classic calendar batch visibility, supply athlete, is_hidden and either workout_ids "
+            "or start_date and end_date. Preview by default, then execute with its exact digest."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Workout ID"},
+                "workout_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                                "description": "Explicit classic IDs for batch visibility only."},
+                "start_date": {"type": "string", "format": "date", "description": "Inclusive batch start date."},
+                "end_date": {"type": "string", "format": "date", "description": "Inclusive batch end date."},
+                "dry_run": {"type": "boolean", "default": True, "description": "Preview batch visibility."},
+                "expected_preview_digest": {"type": "string", "description": "Digest from the batch preview."},
                 "sport": {"type": "string", "enum": list(SPORT_TYPE_MAP.keys())},
                 "subtype_id": {"type": "integer"},
                 "title": {"type": "string"},
@@ -345,7 +354,11 @@ TOOLS = [
                     "description": RAW_STRUCTURE_DESCRIPTION,
                 },
             },
-            "required": ["workout_id"],
+            "anyOf": [
+                {"required": ["workout_id"]},
+                {"required": ["workout_ids", "is_hidden"]},
+                {"required": ["start_date", "end_date", "is_hidden"]},
+            ],
         },
     ),
     Tool(
@@ -2534,6 +2547,18 @@ async def _h_create_workout(args):
 
 @_handler("tp_update_workout")
 async def _h_update_workout(args):
+    selectors = {"workout_ids", "start_date", "end_date"}
+    if selectors & args.keys():
+        if args.keys() - (selectors | {"is_hidden", "dry_run", "expected_preview_digest"}):
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Batch selectors support classic workout visibility only."}
+        return await set_classic_visibility(
+            args.get("is_hidden"), args.get("workout_ids"), args.get("start_date"), args.get("end_date"),
+            args.get("dry_run", True), args.get("expected_preview_digest"),
+        )
+    if "workout_id" not in args or {"dry_run", "expected_preview_digest"} & args.keys():
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Supply a workout ID, or batch visibility selectors."}
     return await tp_update_workout(
         workout_id=args["workout_id"], sport=args.get("sport"),
         subtype_id=args.get("subtype_id"), title=args.get("title"),
