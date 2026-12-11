@@ -23,7 +23,12 @@ from tp_mcp.tools.plan_transfer_core import (
     _request,
     _sha,
 )
-from tp_mcp.tools.plan_transfer_provider import TrainingPeaksTransferGateway, _classic, _derived_velocity
+from tp_mcp.tools.plan_transfer_provider import (
+    _CLASSIC_FIELDS,
+    TrainingPeaksTransferGateway,
+    _classic,
+    _derived_velocity,
+)
 from tp_mcp.tools.plan_workout_writer import put_athlete_workout, stable, validate_reviewed_media_delta
 from tp_mcp.tools.workout_revision import (
     TRANSFER_BUILDER_FIELDS,
@@ -39,6 +44,17 @@ _MAX_SELECTION = 25
 _DENIED = {"FORBIDDEN_ENDPOINT", "PREMIUM_REQUIRED", "AUTH_INVALID", "AUTH_EXPIRED"}
 _BASE_FIELDS = TRANSFER_FIELDS | TRANSFER_IDENTITY_FIELDS
 _HASHED_DIFF_FIELDS = {"description", "structure", "structuredWorkout"}
+_FILE_FIELDS = {
+    "attachments", "fileAttachments", "deviceFiles", "attachmentFiles",
+    "attachmentFileInfos", "workoutDeviceFileInfos",
+}
+_PROTECTED_FIELDS = set(_CLASSIC_FIELDS) | _FILE_FIELDS | {
+    "workoutId", "athleteId", "workoutDay", "orderOnDay", "isHidden",
+    "startTimePlanned", "startTime", "startTimeActual", "completed",
+    "completedDate", "totalTime", "distance", "tssActual", "if", "calories",
+    "powerAverage", "normalizedPowerActual", "heartRateAverage", "cadenceAverage", "elevationGain",
+    "athleteComments", "coachComments", "workoutComments", "hasPrivateWorkoutNoteForCaller", "rpe", "feeling",
+}
 
 
 def _receipt_request(
@@ -105,7 +121,13 @@ def _derived(row: dict[str, Any]) -> bool:
 
 
 def _fingerprint(row: dict[str, Any], allow_derived: bool) -> str:
-    fields = stable(row)
+    # Bind the reviewed revision to the workout contract, not the per-read
+    # envelope. The writer still passes through the full latest provider row.
+    planned = {name for name, value in row.items() if name.endswith("Planned") and value is not None}
+    fields = stable({name: row.get(name) for name in _PROTECTED_FIELDS | planned})
+    for name in _FILE_FIELDS:
+        if fields[name] is None:
+            fields[name] = []
     for name in ("structure", "structuredWorkout"):
         if name in fields and fields[name] is not None:
             parsed = structure_value(fields[name])
@@ -213,7 +235,7 @@ async def _apply(
     pending = {sid for sid in approved if items[sid]["state"] == "READY" and items[sid]["changes"]}
     if pending:
         fresh = await gateway.classic_revision_sources(request, title, pending)
-        _need(all(fresh[sid] == sources[sid] for sid in pending),
+        _need(all(projection(fresh[sid], _BASE_FIELDS) == sources[sid] for sid in pending),
               "SOURCE_CHANGED", "Run a fresh preview for the new source revision.")
     writes = 0
     for sid, entry in items.items():
@@ -292,6 +314,7 @@ async def tp_revise_transferred_classic_workouts(
                 resuming = execute and previous and previous["digest"] == expected_preview_digest
                 try:
                     sources = await gateway.classic_revision_sources(request, expected_plan_title, set(mapping))
+                    sources = {sid: projection(row, _BASE_FIELDS) for sid, row in sources.items()}
                 except TransferError as exc:
                     if not resuming or exc.code not in {"SOURCE_WORKOUT_MISSING", "SOURCE_TITLE_CHANGED"}:
                         raise
@@ -319,9 +342,11 @@ async def tp_revise_transferred_classic_workouts(
                     writes = await _apply(gateway, request, expected_plan_title, path, ledger, transfer_hash,
                                           operation, sources, binding == operation["binding"])
         return {"success": True, "plan_id": plan_id, "athlete_id": athlete_id, "preview": not execute,
-                "preview_digest": operation["digest"], "provider_writes": writes, "items": _rows(operation)}
+                "preview_digest": operation["digest"], "source_revision_digest": operation["binding"],
+                "provider_writes": writes, "items": _rows(operation)}
     except TransferError as exc:
         return {"isError": True, "success": False, "error_code": exc.code, "message": str(exc),
+                "preview_digest": operation.get("digest"), "source_revision_digest": operation.get("binding"),
                 "items": _rows(operation) if operation else []}
     except ExerciseMediaGateError:
         return {"isError": True, "success": False, "error_code": "EXERCISE_MEDIA_GATE"}
