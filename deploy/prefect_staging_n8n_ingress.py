@@ -7,6 +7,7 @@ import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from socketserver import TCPServer
 
 from prefect_staging_receipt import verify
 
@@ -37,6 +38,10 @@ class ReadbackServer(ThreadingHTTPServer):
         self.context = context
         super().__init__(address, ReadbackHandler)
 
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
     def get_request(self):
         connection, address = super().get_request()
         try:
@@ -54,6 +59,6 @@ def start():
     context.load_cert_chain(credentials / "n8n-readback.crt", credentials / "n8n-readback.key")
     context.load_verify_locations(cafile=credentials / "n8n-readback-client-ca.crt")
     context.verify_mode = ssl.CERT_REQUIRED
-    server = ReadbackServer((os.environ["IRONMAN_N8N_READBACK_BIND"], 8746), context)
+    server = ReadbackServer((os.environ["IRONMAN_N8N_READBACK_BIND"], 8747), context)
     Thread(target=server.serve_forever, daemon=True).start()
     return server
