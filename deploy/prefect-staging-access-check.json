@@ -1,1 +1,1 @@
-{"operation":"status","target":"ironman-prefect-staging"}
+{"operation":"status","target":"ironman-prefect-staging","check":"post-n8n-readback"}
