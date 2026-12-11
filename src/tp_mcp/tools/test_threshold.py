@@ -27,7 +27,8 @@ _CANDIDATE = re.compile(r"\b(?:retest|test|cp\s*8|cp\s*20|css|t\s*1000|t\s*1500|
 async def tp_find_threshold_tests(
     expected_athlete_id: int, start_date: str, end_date: str,
 ) -> dict[str, Any]:
-    if type(expected_athlete_id) is not int or athlete_override.get() != str(expected_athlete_id):
+    if (type(expected_athlete_id) is not int or expected_athlete_id <= 0
+            or athlete_override.get() != str(expected_athlete_id)):
         return _error("TARGET_MISMATCH", "Supply the exact numeric athlete ID.")
     result = await tp_get_workouts(start_date, end_date, "completed")
     if result.get("isError"):
@@ -57,20 +58,22 @@ def _selected_lap(laps: list[Any], group: list[int], power: bool) -> dict[str, A
         if not isinstance(lap, dict):
             return None
         t, e = lap.get("total_timer_time"), lap.get("total_elapsed_time")
-        if not _number(t) or not _number(e) or t <= 0 or e <= 0 or abs(t - e) > 1:
+        if not _number(t) or not _number(e):
             return None
-        timer += t
-        elapsed += e
+        if float(t) <= 0 or float(e) <= 0 or abs(float(t) - float(e)) > 1:
+            return None
+        timer += float(t)
+        elapsed += float(e)
         if power:
             watts = lap.get("avg_power")
-            if not _number(watts) or watts <= 0:
+            if not _number(watts) or float(watts) <= 0:
                 return None
-            watt_seconds += watts * t
+            watt_seconds += float(watts) * float(t)
         else:
             metres = lap.get("total_distance")
-            if not _number(metres) or metres <= 0:
+            if not _number(metres) or float(metres) <= 0:
                 return None
-            distance += metres
+            distance += float(metres)
     return {"lap_indices": group, "timer_seconds": timer, "elapsed_seconds": elapsed,
             "distance_m": None if power else distance,
             "mean_power_w": watt_seconds / timer if power else None}
@@ -95,13 +98,13 @@ def _estimate(protocol: str, laps: list[Any], selections: list[list[int]]) -> di
         if count == 2:
             recovery = laps[selections[0][-1] + 1:selections[1][0]]
             times = [x.get("total_elapsed_time") if isinstance(x, dict) else None for x in recovery]
-            if not times or any(not _number(t) or t <= 0 for t in times):
+            if not times or any(not _number(t) or float(t) <= 0 for t in times):
                 return _error("RECOVERY_NOT_VERIFIED", "Cannot verify recorded inter-test recovery.")
-            rest = sum(times)
+            rest = sum(float(t) for t in times)
             if not 540 <= rest <= 660:
                 return _error("RECOVERY_NOT_VERIFIED", "Recorded recovery outside 9–11 min screening tolerance.")
         factor = 0.90 if count == 2 else 0.95
-        raw = max(x["mean_power_w"] for x in efforts) * factor
+        raw = max(float(x["mean_power_w"]) for x in efforts) * factor
         threshold = int(raw + 0.5)
         formula = "0.90 × best actual 8-minute mean power" if count == 2 else "0.95 × actual 20-minute mean power"
     else:
@@ -112,7 +115,7 @@ def _estimate(protocol: str, laps: list[Any], selections: list[list[int]]) -> di
         # Allow small measurement error on a 5k; pool tests require prescribed metres.
         for x, metres in zip(efforts, distances, strict=True):
             tolerance = 50 if protocol == "run_5k" else 0.01
-            if abs(x["distance_m"] - metres) > tolerance:
+            if abs(float(x["distance_m"]) - metres) > tolerance:
                 return _error("INVALID_TEST_DISTANCE", "Selected actual distance differs from the protocol.")
         if protocol == "swim_css":
             delta = efforts[0]["elapsed_seconds"] - efforts[1]["elapsed_seconds"]
@@ -136,7 +139,8 @@ async def tp_propose_test_threshold(
     expected_athlete_id: int, workout_id: str, protocol: str,
     lap_groups: list[list[int]], file_id: str | None = None,
 ) -> dict[str, Any]:
-    if type(expected_athlete_id) is not int or athlete_override.get() != str(expected_athlete_id):
+    if (type(expected_athlete_id) is not int or expected_athlete_id <= 0
+            or athlete_override.get() != str(expected_athlete_id)):
         return _error("TARGET_MISMATCH", "Supply the exact numeric athlete ID.")
     if protocol not in _PROTOCOLS:
         return _error("VALIDATION_ERROR", "Select an approved test protocol.")

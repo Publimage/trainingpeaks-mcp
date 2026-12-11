@@ -6,7 +6,7 @@ import pytest
 from tp_mcp.client.context import athlete_override
 from tp_mcp.client.http import APIResponse
 from tp_mcp.tools.test_threshold import _estimate, tp_find_threshold_tests, tp_propose_test_threshold
-from tp_mcp.tools.zone_lifecycle import tp_manage_zone_set
+from tp_mcp.tools.zone_lifecycle import tp_get_zone_snapshot, tp_manage_zone_set
 
 
 def group(sport, threshold=250, method=1):
@@ -15,7 +15,8 @@ def group(sport, threshold=250, method=1):
 
 
 @pytest.fixture
-def state():
+def state(tmp_path, monkeypatch):
+    monkeypatch.setattr("tp_mcp.tools.zone_lifecycle._RECEIPT_DIR", tmp_path / "snapshots")
     data = {"athleteId": 123, "powerZones": [group(0)], "heartRateZones": [],
             "speedZones": [group(0, 4, 5), group(1, 1, 12)]}
     token = athlete_override.set("123")
@@ -58,6 +59,8 @@ async def test_full_lifecycle(state):
     create, execute = await apply(data, "calculate", calculation_method=1, threshold=200)
     replay = await tp_manage_zone_set(**execute)
     assert replay["already_applied"] and replay["provider_writes"] == 0
+    saved = await tp_get_zone_snapshot(123, create["snapshot_id"])
+    assert saved["success"] and saved["receipt"]["before_groups"] == baseline["powerZones"]
     original = copy.deepcopy(create["after"])
     change, _ = await apply(data, "calculate", calculation_method=5, threshold=250)
     assert change["after"]["calculationMethod"] == 5
@@ -137,3 +140,15 @@ async def test_discover_and_propose_from_actual_fit():
             assert proposal["review_required"] and len(proposal["evidence_digest"]) == 64
     finally:
         athlete_override.reset(token)
+
+@pytest.mark.asyncio
+async def test_snapshot_failure_prevents_provider_write(state):
+    data, mi, _ = state
+    args = dict(metric="power", workout_type_id=2, expected_athlete_id=123,
+                expected_groups=copy.deepcopy(data["powerZones"]), action="calculate",
+                calculation_method=1, threshold=200)
+    preview = await tp_manage_zone_set(**args)
+    with patch("tp_mcp.tools.zone_lifecycle._save_receipt", side_effect=OSError("disk full")):
+        result = await tp_manage_zone_set(**args, dry_run=False, expected_preview_digest=preview["preview_digest"])
+    assert result["error_code"] == "SNAPSHOT_SAVE_FAILED"
+    mi.put.assert_not_awaited()

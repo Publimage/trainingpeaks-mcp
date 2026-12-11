@@ -4,12 +4,72 @@ The native calculator is read-only. All persistence uses the established
 zone-array writer; no workout structures are edited by this module.
 """
 import copy
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from tp_mcp.client import TPClient
 from tp_mcp.client.context import athlete_override
 from tp_mcp.tools.settings import _METRIC_KEYS, _ZONE_WTID, _calculated_zones, _put_zone_array
 from tp_mcp.tools.zone_restore import _digest, _error, _number, _valid_snapshot
+
+# Private MCP state, never the public code repository.
+_RECEIPT_DIR = Path.home() / ".trainingpeaks-mcp" / "zone_snapshots"
+
+
+def _save_receipt(receipt: dict[str, Any]) -> None:
+    """Persist the exact before/after binding before any provider mutation."""
+    _RECEIPT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if _RECEIPT_DIR.is_symlink() or _RECEIPT_DIR.stat().st_mode & 0o077:
+        raise OSError("Zone snapshot directory must be private and not a symlink.")
+    path = _RECEIPT_DIR / (receipt["preview_digest"] + ".json")
+    encoded = json.dumps(receipt, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    # Atomic publication without replacing an earlier receipt.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=_RECEIPT_DIR, delete=False) as tmp:
+        temp_path = Path(tmp.name)
+        try:
+            tmp.write(encoded)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.chmod(temp_path, 0o600)
+            try:
+                os.link(temp_path, path)
+            except FileExistsError:
+                if path.is_symlink() or path.stat().st_mode & 0o077 or path.read_text() != encoded:
+                    raise OSError("Existing receipt is not an identical private snapshot.") from None
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+async def tp_get_zone_snapshot(expected_athlete_id: int, snapshot_id: str) -> dict[str, Any]:
+    """Retrieve a previously saved rollback receipt for the explicit authorized athlete."""
+    if (type(expected_athlete_id) is not int or expected_athlete_id <= 0
+            or athlete_override.get() != str(expected_athlete_id)):
+        return _error("TARGET_MISMATCH", "Supply the exact numeric athlete ID.")
+    if not isinstance(snapshot_id, str) or not re.fullmatch(r"[0-9a-f]{64}", snapshot_id):
+        return _error("VALIDATION_ERROR", "Snapshot ID must be a SHA-256 digest.")
+    async with TPClient() as client:
+        athlete_id = await client.ensure_athlete_id()
+        if athlete_id != expected_athlete_id:
+            return _error("TARGET_MISMATCH", "Resolved athlete does not match expected athlete ID.")
+        arrays, err = await _read(client, athlete_id)
+        if err is not None or arrays is None:
+            return err or _error("INVALID_SETTINGS", "Cannot verify authorized athlete.")
+    path = _RECEIPT_DIR / (snapshot_id + ".json")
+    try:
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            return _error("SNAPSHOT_UNAVAILABLE", "Private snapshot unavailable.")
+        receipt = json.loads(path.read_text())
+        keys = ("athlete_id", "metric", "workout_type_id", "action", "before_groups", "after_groups", "other_metrics")
+        binding = {k: receipt[k] for k in keys}
+        if receipt["athlete_id"] != expected_athlete_id or _digest(binding) != snapshot_id:
+            return _error("SNAPSHOT_UNAVAILABLE", "Snapshot identity or integrity mismatch.")
+    except (OSError, TypeError, ValueError, KeyError):
+        return _error("SNAPSHOT_UNAVAILABLE", "Private snapshot unavailable.")
+    return {"success": True, "snapshot_id": snapshot_id, "receipt": receipt}
 
 
 async def _read(client: TPClient, athlete_id: int) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -148,7 +208,8 @@ async def tp_manage_zone_set(
             if metric == "speed":
                 # A method change must not inherit an unrelated distance-test anchor.
                 desired["distance"] = distance if distance is not None else (
-                    desired.get("distance", 0) if current and current.get("calculationMethod") == calculation_method else 0
+                    desired.get("distance", 0)
+                    if current and current.get("calculationMethod") == calculation_method else 0
                 )
             if metric == "heartrate":
                 for key, value in (("maximumHeartRate", maximum_heart_rate), ("restingHeartRate", resting_heart_rate)):
@@ -194,6 +255,11 @@ async def tp_manage_zone_set(
         fresh, error = await _read(client, athlete_id)
         if error is not None or fresh != arrays:
             return _error("PREVIEW_CHANGED", "Settings changed during preparation.", provider_writes=0)
+        try:
+            _save_receipt(receipt)
+        except (OSError, TypeError, ValueError):
+            return _error("SNAPSHOT_SAVE_FAILED", "Cannot save private rollback snapshot; no write.", provider_writes=0)
+        receipt["snapshot_id"] = digest
         write_error = await _put_zone_array(client, athlete_id, path, payload)
         observed, read_error = await _read(client, athlete_id)
         intended = {**arrays, metric: payload}

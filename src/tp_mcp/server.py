@@ -148,7 +148,7 @@ from tp_mcp.tools import (
 )
 from tp_mcp.tools.classic_visibility import set_classic_visibility
 from tp_mcp.tools.zone_restore import tp_restore_zone_set
-from tp_mcp.tools.zone_lifecycle import tp_manage_zone_set
+from tp_mcp.tools.zone_lifecycle import tp_get_zone_snapshot, tp_manage_zone_set
 from tp_mcp.tools.test_threshold import tp_find_threshold_tests, tp_propose_test_threshold
 from tp_mcp.tools.events import EVENT_TYPES
 from tp_mcp.tools.plan_athlete_revision import tp_revise_transferred_classic_workouts
@@ -1143,6 +1143,18 @@ TOOLS = [
                 "expected_preview_digest": {"type": "string"},
             },
             "required": ["metric", "workout_type_id", "expected_athlete_id", "expected_groups", "action"],
+        },
+    ),
+    Tool(
+        name="tp_get_zone_snapshot",
+        description="Read a private rollback snapshot by its digest for the explicitly targeted athlete.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "snapshot_id": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "snapshot_id"],
         },
     ),
     Tool(
@@ -2433,7 +2445,7 @@ for _tool in TOOLS:
 # ---------------------------------------------------------------------------
 
 _READ_ONLY_PREFIXES = ("tp_get_", "tp_list_", "tp_download_", "tp_search_", "tp_validate_", "tp_analyze_")
-_READ_ONLY_EXTRA = {"tp_auth_status"}
+_READ_ONLY_EXTRA = {"tp_auth_status", "tp_find_threshold_tests", "tp_propose_test_threshold"}
 
 # DestructiveHint covers deletion AND modification that overwrites existing
 # user data; the former may be irreversible, and the latter may lose an old
@@ -3009,6 +3021,10 @@ async def _h_update_speed(args):
 @_handler("tp_manage_zone_set")
 async def _h_manage_zone_set(args):
     return await tp_manage_zone_set(**{k: v for k, v in args.items() if k != "athlete"})
+
+@_handler("tp_get_zone_snapshot")
+async def _h_get_zone_snapshot(args):
+    return await tp_get_zone_snapshot(args["expected_athlete_id"], args["snapshot_id"])
 
 @_handler("tp_find_threshold_tests")
 async def _h_find_threshold_tests(args):
