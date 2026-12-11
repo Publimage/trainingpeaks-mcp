@@ -1,8 +1,13 @@
 import unittest
+from contextlib import ExitStack
 from copy import deepcopy
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from scripts.ironman_jobs.ironman_unified_changeset_engine import (
-    OWNER, ChangeStop, SecurityDenied, WriteUncertain, digest,
+    OWNER, SCHEMA, ChangeStop, Ledger, SecurityDenied, WriteUncertain, digest,
+    run_changeset,
 )
 from scripts.ironman_jobs.ironman_unified_library_strength_adapter import (
     ReviewedNativeStrengthInstructionsAdapter,
@@ -87,3 +92,37 @@ class NativeStrengthInstructionsTests(unittest.TestCase):
                 }
                 with self.assertRaises(error):
                     self.adapter.apply(change)
+
+
+    def test_changeset_retry_uses_receipt_and_restore_verifies_full_snapshot(self):
+        original = self.adapter.read(self.change)
+        revision = "a" * 40
+        scope = "lab:strength:instructions"
+        registry = {self.change["kind"]: self.adapter}
+
+        with ExitStack() as stack:
+            directory = stack.enter_context(TemporaryDirectory())
+            ledger = Ledger(Path(directory) / "changes.sqlite")
+            stack.callback(ledger.db.close)
+
+            def execute(request_id, change):
+                return run_changeset(
+                    {"request_id": request_id, "schema": SCHEMA, "owner_id": OWNER,
+                     "reviewed_revision": revision, "approval_scope": scope,
+                     "changes": [{**change, "id": "instructions", "depends_on": []}]},
+                    registry, ledger, execute=True, reviewed_revision=revision,
+                    approval_scope=scope, authorize_execution=lambda *_: True,
+                )
+
+            edit = self.prepare("Temporary")
+            first = execute("lab-edit", edit)
+            repeated = execute("lab-edit", edit)
+            self.assertEqual(first["results"][0]["state"], "DONE_VERIFIED")
+            self.assertEqual(repeated["results"][0]["state"], "DONE_VERIFIED")
+            self.assertEqual(first["provider_writes_claimed"], 1)
+            self.assertEqual(repeated["provider_writes_claimed"], 0)
+
+            restored = execute("lab-restore", self.prepare("Original"))
+            self.assertEqual(restored["results"][0]["state"], "DONE_VERIFIED")
+            self.assertEqual(self.adapter.read(self.change), original)
+            self.assertEqual(self.writes, [(10, 20, "Temporary"), (10, 20, "Original")])
