@@ -188,6 +188,56 @@ class TestEnsureAthleteId:
         assert client.athlete_id is None
 
 
+class TestLiveRoster:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("athlete_id", [901, 12004, 890001])
+    async def test_new_link_and_withdrawal_are_seen_without_restart(self, athlete_id):
+        from tp_mcp.client.context import athlete_override
+
+        member = {"athleteId": athlete_id, "firstName": "New", "lastName": "Runner"}
+        client = TPClient()
+        client.get = AsyncMock(side_effect=[
+            APIResponse(success=True, data={"personId": 123, "athletes": []}),
+            APIResponse(success=True, data={"personId": 123, "athletes": [member]}),
+            APIResponse(success=True, data={"personId": 123, "athletes": []}),
+            APIResponse(success=False, message="Provider refused access"),
+        ])
+        token = athlete_override.set("New Runner")
+        try:
+            assert await client.ensure_athlete_id() is None
+            assert await client.ensure_athlete_id() == athlete_id
+            assert await client.ensure_athlete_id() is None
+            assert client.athlete_id is None
+            assert await client.ensure_athlete_id() is None
+        finally:
+            athlete_override.reset(token)
+        assert client.get.await_count == 4
+        assert all(c.args == ("/users/v3/user",) for c in client.get.await_args_list)
+
+    @pytest.mark.asyncio
+    async def test_group_only_id_is_not_an_authorized_roster_identity(self):
+        from tp_mcp.client.context import athlete_override
+
+        client = TPClient()
+        client.get = AsyncMock(return_value=APIResponse(success=True, data={"personId": 123, "athletes": []}))
+        token = athlete_override.set("901")
+        try:
+            assert await client.ensure_athlete_id() is None
+        finally:
+            athlete_override.reset(token)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [[], {"user": None}, {"athletes": None}, {"athletes": [None]}])
+    async def test_invalid_roster_fails_closed_instead_of_returning_previous_data(self, payload):
+        client = TPClient()
+        client.get = AsyncMock(side_effect=[
+            APIResponse(success=True, data={"personId": 123, "athletes": []}),
+            APIResponse(success=True, data=payload),
+        ])
+        assert await client._get_user_data() == {"personId": 123, "athletes": []}
+        assert await client._get_user_data() is None
+
+
 class TestSharedTokenCache:
     """Tests for shared TokenCache across TPClient instances."""
 

@@ -2,8 +2,9 @@
 
 The bridge is disabled unless an explicit server-local JSON config exists.
 It binds only to the configured private interface, accepts only allowlisted
-source IPs and athlete IDs. Swim template reads require a separate, explicit
-server-local allowlist. Existing Radar behavior is preserved.
+source IPs and athlete IDs, and requires an authenticated, pinned mTLS peer.
+Swim reads require a separate server-local allowlist. Endpoint payload semantics
+are preserved; existing clients need coordinated TLS migration.
 No TrainingPeaks write tools are imported or reachable here.
 """
 from __future__ import annotations
@@ -18,10 +19,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from tp_mcp.bridge_tls import BridgeHTTPServer, BridgeTLSError, authenticated_peer, tls_context, validate_tls_config
 from tp_mcp.client.context import athlete_override
+from tp_mcp.swim_audit_bridge import authorize_request, build_swim_input, validate_allowlist
 from tp_mcp.tools.metrics import tp_get_metrics
 from tp_mcp.tools.workouts import tp_get_workout, tp_get_workouts
-from tp_mcp.swim_audit_bridge import authorize_request, build_swim_input, validate_allowlist
+from tp_mcp.unified_read_bridge import READ_PATH, build_private_read, validate_policy
 
 DEFAULT_CONFIG = Path("/home/ironman/.config/ironman/private_bridge.json")
 MAX_BODY_BYTES = 65536
@@ -36,7 +39,8 @@ def _load_config(path: Path | None = None) -> dict[str, Any] | None:
     config_path = path or Path(os.environ.get("IRONMAN_PRIVATE_BRIDGE_CONFIG", str(DEFAULT_CONFIG)))
     if not config_path.exists():
         return None
-    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    from scripts.ironman_jobs.ironman_authorization import read_host_file
+    raw = json.loads(read_host_file(config_path, 65536))
     host = str(raw.get("host") or "").strip()
     port = int(raw.get("port") or 0)
     allowed_sources = {str(x).strip() for x in raw.get("allowed_sources", []) if str(x).strip()}
@@ -57,8 +61,18 @@ def _load_config(path: Path | None = None) -> dict[str, Any] | None:
         allowed_swim_templates = validate_allowlist(raw.get("allowed_swim_templates", []))
     except ValueError as exc:
         raise BridgeConfigError("INVALID_SWIM_TEMPLATE_ALLOWLIST") from exc
+    try:
+        allowed_unified_reads = validate_policy(raw.get("allowed_unified_reads", []))
+    except ValueError as exc:
+        raise BridgeConfigError("INVALID_UNIFIED_READ_ALLOWLIST") from exc
+    try:
+        tls = validate_tls_config(raw.get("tls"), server=True)
+    except BridgeTLSError as exc:
+        raise BridgeConfigError(str(exc)) from exc
     return {
+        "tls": tls,
         "allowed_swim_templates": allowed_swim_templates,
+        "allowed_unified_reads": allowed_unified_reads,
         "host": host,
         "port": port,
         "allowed_sources": allowed_sources,
@@ -168,13 +182,27 @@ def _persist_radar_result(payload: dict[str, Any], config: dict[str, Any]) -> di
 
 
 def _redact_admin_text(value: str) -> str:
+    """Redact credentials in Prefect admin logs before storing the receipt."""
     import re
-    return re.sub(
-        r"(?i)(authorization|bearer|cookie|password|secret|token)\\s*[:=]\\s*\\S+",
-        "[redacted]",
-        value[:12000],
-    )
 
+    # CLI/admin transports can carry physical or escaped line separators.
+    # Normalize only those separators (never unicode_escape arbitrary text)
+    # before applying the one shared log redaction policy.
+    clean = value[:12000].replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\r", "\n")
+    # Values may contain spaces/multiple cookies or quoted JSON fields.
+    # Redact the entire credential-bearing logical line, not just one word.
+    clean = re.sub(
+        r"(?im)\b(?:authorization|proxy-authorization|cookie|set-cookie|password|secret|token|"
+        r"access[_-]?token|refresh[_-]?token|api[_-]?key)['\"]?\s*[:=][^\r\n]*",
+        "[redacted]",
+        clean,
+    )
+    # A bare Bearer token need not have a credential field name.
+    return re.sub(
+        r"(?i)\bbearer\s+\S+",
+        "[redacted]",
+        clean,
+    )
 
 def _persist_admin_result(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     import re
@@ -195,7 +223,7 @@ def _persist_admin_result(payload: dict[str, Any], config: dict[str, Any]) -> di
     if str(payload.get("source_host") or "") != "ironman-prefect-staging":
         raise ValueError("ADMIN_RESULT_SOURCE_HOST_INVALID")
 
-    clean = {
+    clean: dict[str, Any] = {
         "schema": "IRONMAN_PREFECT_ADMIN_RESULT_V1",
         "job_id": job_id,
         "operation": operation,
@@ -222,6 +250,11 @@ def _persist_admin_result(payload: dict[str, Any], config: dict[str, Any]) -> di
         tmp.replace(path)
         os.chmod(path, 0o600)
     return {"stored": True, "job_id": job_id, "operation": operation, "state": state}
+
+
+async def _build_unified_resource_input(payload: Any, config: dict[str, Any]) -> dict:
+    # authorize() runs before read_trainingpeaks_item creates a provider session.
+    return await build_private_read(payload, config.get("allowed_unified_reads", []))
 
 
 async def _build_swim_audit_input(payload: Any, config: dict[str, Any]) -> dict:
@@ -257,6 +290,11 @@ def _handler_factory(config: dict[str, Any]):
             if not self._source_allowed():
                 self._write_json(403, {"error": "SOURCE_NOT_ALLOWED"})
                 return
+            try:
+                authenticated_peer(self.connection, str(self.client_address[0]), config)
+            except BridgeTLSError:
+                self._write_json(403, {"error": "BRIDGE_PEER_NOT_AUTHORIZED"})
+                return
             if urlparse(self.path).path == "/health":
                 self._write_json(200, {
                     "status": "ok",
@@ -270,14 +308,19 @@ def _handler_factory(config: dict[str, Any]):
             if not self._source_allowed():
                 self._write_json(403, {"error": "SOURCE_NOT_ALLOWED"})
                 return
+            try:
+                peer = authenticated_peer(self.connection, str(self.client_address[0]), config)
+            except BridgeTLSError:
+                self._write_json(403, {"error": "BRIDGE_PEER_NOT_AUTHORIZED"})
+                return
             path = urlparse(self.path).path
             if path not in {"/v1/radar-input", "/v1/radar-result", "/v1/admin-result",
-                            "/v1/swim-audit-input"}:
+                            "/v1/swim-audit-input", READ_PATH}:
                 self._write_json(404, {"error": "NOT_FOUND"})
                 return
             try:
                 length = int(self.headers.get("Content-Length") or "0")
-                if path == "/v1/swim-audit-input":
+                if path in ("/v1/swim-audit-input", READ_PATH):
                     limit = 4096
                 elif path == "/v1/radar-result":
                     limit = MAX_RESULT_BYTES
@@ -288,6 +331,24 @@ def _handler_factory(config: dict[str, Any]):
                 if length <= 0 or length > limit:
                     raise ValueError("INVALID_BODY_SIZE")
                 payload = json.loads(self.rfile.read(length))
+                if path == READ_PATH:
+                    from scripts.ironman_jobs.ironman_unified_changeset_engine import SecurityDenied
+
+                    try:
+                        result = asyncio.run(_build_unified_resource_input(payload, config))
+                    except SecurityDenied:
+                        self._write_json(403, {"error": "UNIFIED_PROVIDER_ACCESS_DENIED"})
+                    except PermissionError:
+                        self._write_json(403, {"error": "UNIFIED_RESOURCE_NOT_ALLOWED"})
+                    except (KeyError, TypeError, ValueError):
+                        self._write_json(400, {"error": "UNIFIED_RESOURCE_UNVERIFIABLE"})
+                    except (TimeoutError, ConnectionError):
+                        self._write_json(503, {"error": "UNIFIED_PROVIDER_UNAVAILABLE"})
+                    except Exception:
+                        self._write_json(424, {"error": "UNIFIED_PROVIDER_READER_FAILED"})
+                    else:
+                        self._write_json(200, result)
+                    return
                 if path == "/v1/swim-audit-input":
                     try:
                         result = asyncio.run(_build_swim_audit_input(payload, config))
@@ -303,7 +364,7 @@ def _handler_factory(config: dict[str, Any]):
                         self._write_json(200, result)
                     return
                 if path in {"/v1/radar-result", "/v1/admin-result"}:
-                    if str(self.client_address[0]) not in config["result_writer_sources"]:
+                    if not peer["result_writer"] or str(self.client_address[0]) not in config["result_writer_sources"]:
                         self._write_json(403, {"error": "RESULT_WRITER_NOT_ALLOWED"})
                         return
                     if path == "/v1/radar-result":
@@ -349,9 +410,11 @@ def maybe_start_private_bridge(path: Path | None = None) -> PrivateBridge | None
     config = _load_config(path)
     if config is None:
         return None
-    server = ThreadingHTTPServer(
+    context = tls_context(config["tls"], server=True)
+    server = BridgeHTTPServer(
         (config["host"], config["port"]),
         _handler_factory(config),
+        context,
     )
     thread = threading.Thread(
         target=server.serve_forever,

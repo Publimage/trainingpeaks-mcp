@@ -581,12 +581,12 @@ class TPClient:
 
     @property
     def athlete_id(self) -> int | None:
-        """Get the cached athlete ID."""
+        """Get the last resolved athlete ID (not authorization for another call)."""
         return self._athlete_id
 
     @athlete_id.setter
     def athlete_id(self, value: int | None) -> None:
-        """Set the athlete ID."""
+        """Set the last observation; ensure_athlete_id still consults the provider."""
         self._athlete_id = value
 
     async def _get_user_data(self) -> dict | None:
