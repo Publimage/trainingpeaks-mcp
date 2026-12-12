@@ -44,7 +44,7 @@ def _rows(table: Table, required: Sequence[str]) -> list[dict[str, Any]]:
     if len(set(header)) != len(header) or not set(required) <= set(header):
         raise ValueError("ARCHIVE_SCHEMA_MISMATCH")
     return [
-        dict(zip(header, row))
+        {field: row[i] if i < len(row) else "" for i, field in enumerate(header)}
         for row in table[1:]
         if any(_text(value) for value in row)
     ]

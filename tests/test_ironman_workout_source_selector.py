@@ -50,7 +50,7 @@ def test_new_model_available_without_code_change():
     assert [item.item_id for item in first] == ["21", "22", "24", "23"]
     assert first[-2].preference == "alias"
     book["TP_LIBRARY_ITEM_INDEX"].append(
-        ["11", "987654", "Corsa", "New easy", "C", ""]
+        ["11", "987654", "Corsa", "New easy", "C"]  # trailing blank omitted
     )
     book["CANONICAL_WORKOUTS"].append(
         ["C", "running", "easy", "1.0", "PUBLISHED", "PASS"]
