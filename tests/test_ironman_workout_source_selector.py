@@ -282,3 +282,70 @@ def test_distance_test_with_null_duration_and_native_strength():
     assert result[1].native["duration_sec"] == 1200
     with pytest.raises(ValueError, match="DIRECT_REUSE_REQUIRED"):
         result[1].classic_plan_item(week=1, day=0)
+
+
+def test_verified_publication_is_discovered_without_index_edit():
+    book = archive()
+    book["CANONICAL_WORKOUTS"] += [
+        ["C", "run", "easy", "1.0", "PUBLISHED", "PASS"],
+        ["D", "run", "easy", "1.0", "DRAFT", "PENDING"],
+        ["E", "run", "easy", "1.0", "PUBLISHED", "PASS"],
+    ]
+    book["PROVIDER_EXPORTS"] = [
+        ["canonical_uid", "provider", "athlete_or_plan_ref", "provider_workout_id",
+         "workout_version", "export_status", "qa_result", "provider_title"],
+        ["C", "trainingpeaks", "workout_library:11", "1001", "1.0",
+         "PUBLISHED_TEMPLATE", "PASS_PRIVATE_PLAN_NATIVE_EXACT", "New workout"],
+        ["D", "trainingpeaks", "workout_library:11", "1002", "1.0",
+         "PUBLISHED_TEMPLATE", "PASS_PRIVATE_PLAN_NATIVE_EXACT", "Draft"],
+        ["E", "trainingpeaks", "workout_library:99", "1003", "1.0",
+         "PUBLISHED_TEMPLATE", "PASS_PRIVATE_PLAN_NATIVE_EXACT", "Other library"],
+        ["E", "trainingpeaks", "workout_library:11", "1004", "0.9",
+         "PUBLISHED_TEMPLATE", "PASS_PRIVATE_PLAN_NATIVE_EXACT", "Wrong version"],
+    ]
+    port, _, tp = readers(book, {"1001": classic_item("1001")})
+
+    def choose(req, candidates):
+        ids = {s.item_id for s in candidates}
+        assert "1001" in ids
+        assert not {"1002", "1003", "1004"} & ids
+        return "11", "1001"
+
+    result = asyncio.run(prepare_production_sources(
+        port, [intent("A")], choose=choose, review=approve,
+    ))
+    assert result[0].classic_plan_item(week=1, day=0)["item_id"] == "1001"
+    assert len(tp.calls) == 1
+    assert "1001" not in [row[1] for row in book["TP_LIBRARY_ITEM_INDEX"]]
+
+
+def test_mapped_draft_cannot_be_selected_even_with_positive_callback():
+    book = archive()
+    book["TP_LIBRARY_ITEM_INDEX"].append(["11", "1000", "Corsa", "Draft", "D", ""])
+    book["CANONICAL_WORKOUTS"].append(
+        ["D", "run", "easy", "1.0", "DRAFT", "PENDING"]
+    )
+    port, _, tp = readers(book, {"1000": classic_item("1000")})
+    with pytest.raises(ValueError, match="NOT_ELIGIBLE"):
+        asyncio.run(prepare_production_sources(
+            port, [intent("A")], choose=lambda *_: ("11", "1000"), review=approve,
+        ))
+    assert tp.calls == []
+
+
+def test_verified_native_strength_is_discovered_without_index_edit():
+    book = archive()
+    book["TP_LIBRARY_ITEM_INDEX"].append(["12", "31", "Forza nativa", "Base", "", ""])
+    book["CANONICAL_WORKOUTS"].append(
+        ["S", "strength", "core", "1.0", "PUBLISHED_LIBRARY_AND_PLAN", "PASS"]
+    )
+    book["STRENGTH_BUILDER_LIBRARY"] = [
+        ["target_library_id", "provider_item_id", "representative_uid",
+         "approval_status", "provider_sync_status", "qa_status", "version",
+         "EDITABLE_LIBRARY_TITLE"],
+        ["12", "32", "S", "APPROVED", "PUBLISHED_NATIVE_LIBRARY_VERIFIED",
+         "PASS_NATIVE_LIBRARY_READBACK", "1.0", "Core new"],
+    ]
+    found = discover_workout_sources(lambda: book, sport="strength", role="core")
+    assert [s.item_id for s in found] == ["32", "31"]
+    assert found[0].roles == {"core"}

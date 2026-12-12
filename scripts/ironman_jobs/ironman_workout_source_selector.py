@@ -97,6 +97,47 @@ def _preference(notes: str) -> str:
     return "variant"
 
 
+def _published_canonical(row: Mapping[str, Any]) -> bool:
+    # These are existing archive lifecycle fields, not preference labels.
+    return (
+        _text(row.get("status")).upper() in {
+            "APPROVED", "PUBLISHED", "PUBLISHED_LIBRARY_AND_PLAN",
+        }
+        and _text(row.get("qa_status")).upper().startswith("PASS")
+        and bool(_text(row.get("workout_version")))
+    )
+
+
+def _verified_export(row: Mapping[str, Any]) -> bool:
+    return (
+        _text(row.get("export_status")).upper() == "PUBLISHED_TEMPLATE"
+        and _text(row.get("qa_result")).upper().startswith("PASS")
+    )
+
+
+def _verified_strength(row: Mapping[str, Any]) -> bool:
+    return (
+        _text(row.get("approval_status")).upper() == "APPROVED"
+        and _text(row.get("provider_sync_status")).upper()
+        == "PUBLISHED_NATIVE_LIBRARY_VERIFIED"
+        and _text(row.get("qa_status")).upper().startswith("PASS")
+        and bool(_text(row.get("version")))
+    )
+
+
+def _reviewable(source: WorkoutSource) -> bool:
+    if source.preference in {"held", "individual"}:
+        return False
+    # A mapped draft alone cannot be made eligible by a choice callback.
+    # A pending future revision does not invalidate an existing approved
+    # model; the review gate must bind the current provider prescription.
+    if source.canonical and not any(_published_canonical(r) for r in source.canonical):
+        return False
+    # Unmapped legacy sources are reviewable, not automatically approved.
+    # Their current canonical approval evidence must be checked by review.
+    return True
+
+
 def discover_workout_sources(
     read_archive: Reader, *, sport: str, role: str
 ) -> tuple[WorkoutSource, ...]:
@@ -107,7 +148,8 @@ def discover_workout_sources(
     evidence, not silently collapsed or treated as current native equality.
     Unmapped legacy models remain discoverable for review. A newly validated
     model registered by the normal archive/library lifecycle is visible on
-    the very next call, even without any reference-priority marker.
+    the very next call, including from a verified export or native strength
+    mapping in an existing shared library before index refresh.
     """
     target_sport = _SPORT.get(sport.casefold())
     if target_sport is None or not role.strip():
@@ -142,9 +184,58 @@ def discover_workout_sources(
             key = (ref.split(":", 1)[1], _text(row["provider_workout_id"]))
             by_export.setdefault(key, []).append(row)
 
+    # The index remains the authority for the shared library scope and
+    # historical holds/aliases. New verified publications in those libraries
+    # can be discovered from the existing export/native strength records,
+    # even before the denormalized index is refreshed. Never resurrect an
+    # old export from a library outside the current indexed scope.
+    indexed_keys = {
+        (_text(row["Library ID"]), _text(row["Item ID"])) for row in index
+    }
+    libraries = {
+        _text(row["Library ID"]) for row in index
+        if _SPORT.get(_text(row["Libreria"]).casefold()) == target_sport
+    }
+    source_rows = list(index)
+    for key, records in by_export.items():
+        if key in indexed_keys or key[0] not in libraries or not all(key):
+            continue
+        verified = [
+            (export, record)
+            for export in records
+            if _verified_export(export)
+            for record in by_uid.get(_text(export["canonical_uid"]), ())
+            if _SPORT.get(_text(record["sport"]).casefold()) == target_sport
+            and _published_canonical(record)
+            and _text(record.get("workout_version")) == _text(export.get("workout_version"))
+        ]
+        if verified:
+            export, record = verified[0]
+            source_rows.append({
+                "Library ID": key[0], "Item ID": key[1], "Libreria": target_sport,
+                "Titolo rilevato": export.get("provider_title") or record.get("title"),
+                "UID collegati": record["canonical_uid"],
+                "Verifica editoriale e rilievi": "Verified archive publication; native review required.",
+            })
+            indexed_keys.add(key)
+    if target_sport == "strength":
+        for key, records in by_strength.items():
+            if key in indexed_keys or key[0] not in libraries or not all(key):
+                continue
+            verified_strength = [r for r in records if _verified_strength(r)]
+            if verified_strength:
+                row = verified_strength[0]
+                source_rows.append({
+                    "Library ID": key[0], "Item ID": key[1], "Libreria": "strength",
+                    "Titolo rilevato": row.get("EDITABLE_LIBRARY_TITLE"),
+                    "UID collegati": row["representative_uid"],
+                    "Verifica editoriale e rilievi": "Verified native publication; native review required.",
+                })
+                indexed_keys.add(key)
+
     found: list[WorkoutSource] = []
     seen: set[tuple[str, str]] = set()
-    for row in index:
+    for row in source_rows:
         row_sport = _SPORT.get(_text(row["Libreria"]).casefold())
         if row_sport != target_sport:
             continue
@@ -197,7 +288,7 @@ def resolve_selected_workout(
         source for source in sources
         if (source.library_id, source.item_id) == (library_id, item_id)
     ]
-    if len(selected) != 1 or selected[0].preference in {"individual", "held"}:
+    if len(selected) != 1 or not _reviewable(selected[0]):
         raise ValueError("WORKOUT_SOURCE_NOT_ELIGIBLE")
     source = selected[0]
     native = read_native(library_id, item_id)
@@ -458,17 +549,19 @@ async def prepare_production_sources(
     book = await readers.read_archive()
     cached: dict[tuple[str, str], dict[str, Any]] = {}
     results = []
+    groups: dict[tuple[str, str], tuple[WorkoutSource, ...]] = {}
     for intent in intents:
         if not intent.objective.strip() or not intent.key.strip():
             raise ValueError("WORKOUT_INTENT_REQUIRED")
         _positive_number(intent.duration_sec)
         _positive_number(intent.distance_m)
-        sources = discover_workout_sources(
-            lambda: book, sport=intent.sport, role=intent.role,
-        )
-        candidates = tuple(
-            s for s in sources if s.preference not in {"held", "individual"}
-        )
+        group = (intent.sport.casefold(), intent.role.casefold())
+        if group not in groups:
+            sources = discover_workout_sources(
+                lambda: book, sport=intent.sport, role=intent.role,
+            )
+            groups[group] = tuple(s for s in sources if _reviewable(s))
+        candidates = groups[group]
         selected = choose(intent, candidates)
         if selected is None:
             results.append(ProductionSelection(
