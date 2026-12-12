@@ -1,1 +1,7 @@
-{"operation":"status","target":"ironman-prefect-staging","check":"post-n8n-readback"}
+{
+  "operation": "deploy",
+  "target": "ironman-prefect-staging",
+  "check": "bootstrap-presence-negative-baseline",
+  "expected_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "target_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+}
