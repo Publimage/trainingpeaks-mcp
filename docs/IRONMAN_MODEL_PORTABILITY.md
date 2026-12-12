@@ -394,3 +394,9 @@ stops on the existing digest mismatch. A search result is never a grant;
 expired capabilities and denied routes are not eligible. Live metadata is
 still excluded from model inference. Tests use synthetic inputs and a fake
 model, with actual SQLite state and no provider tool calls.
+
+The frozen query summary binds project, scope and principal digest, even for
+zero matches. A non-Manager agent cannot consume the Manager routing contract.
+A retained denial can be superseded only by a bound allow observed later;
+equal timestamps do not establish order. Replayed advisory receipts describe
+the frozen historical request, not the current catalog or approval state.

@@ -403,8 +403,11 @@ def test_refresh_does_not_forget_denial_or_reuse_stale_allow():
     refreshed = compile_(observations, previous_catalog=denied)
     assert refreshed["capabilities"][0]["authorization"]["observed_state"] == "DENY"
     assert not search_capabilities(refreshed, query="move", now=NOW)[0]["route_candidate"]
-    allowed = compile_(observations, previous_catalog=denied, assessments=[{**claim, "state": "ALLOW"}])
-    assert search_capabilities(allowed, query="move", now=NOW)[0]["authorization"] == "ALLOW"
+    same_time = compile_(observations, previous_catalog=denied, assessments=[{**claim, "state": "ALLOW"}])
+    assert not search_capabilities(same_time, query="move", now=NOW)[0]["route_candidate"]
+    allowed = compile_(observations, previous_catalog=denied, now=NOW + 1,
+                       assessments=[{**claim, "state": "ALLOW", "observed_at": NOW + 1}])
+    assert search_capabilities(allowed, query="move", now=NOW + 1)[0]["authorization"] == "ALLOW"
     fresh_observations = [snapshot(stage, [item()], at=NOW + 5)
                           for stage in ("source", "deployed", "exposed")]
     candidate = compile_(fresh_observations, now=NOW + 5, assessments=[{**claim, "state": "ALLOW"}])

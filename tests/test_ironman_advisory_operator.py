@@ -229,3 +229,19 @@ def test_expired_catalog_cannot_admit_old_candidate(tmp_path):
         assert "route" not in request.output_schema["properties"]["action"]["enum"]
     finally:
         store.close()
+
+
+def test_empty_search_cannot_reuse_key_across_scopes(tmp_path):
+    catalog = _catalog_fixture()
+    args = {**_catalog_arguments(catalog), "query": "missing"}
+    store = DraftStore(tmp_path / "drafts.sqlite3")
+    try:
+        selector = prepare_owned_catalog_fixture(store, **args)
+        assert prepare_owned_catalog_fixture(store, **args) == selector
+        other = {**catalog, "scope_ref": "another.scope"}
+        with pytest.raises(DraftStop, match="ADVISORY_REQUEST_DRIFT"):
+            prepare_owned_catalog_fixture(store, **{**args, "catalog": other, "scope_ref": "another.scope"})
+        with pytest.raises(ValueError, match="CATALOG_MANAGER_INPUT_INVALID"):
+            prepare_owned_catalog_fixture(store, **{**args, "agent_ref": "coaching-radar@1"})
+    finally:
+        store.close()

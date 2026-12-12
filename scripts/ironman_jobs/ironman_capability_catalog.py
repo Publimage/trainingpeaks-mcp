@@ -409,10 +409,17 @@ def compile_capability_catalog(
                 "observed_state": claim["state"] if claim is not None else None,
                 "observed_at": claim["observed_at"] if claim is not None else None,
             }
-        if ident in prior_denials and facts["authorization"]["state"] != "ALLOW":
-            if facts["authorization"]["observed_state"] != "DENY":
+        if ident in prior_denials:
+            prior = prior_denials[ident]
+            fact = facts["authorization"]
+            newer_allow = (
+                fact["state"] == "ALLOW"
+                and type(prior["observed_at"]) is int and type(fact["observed_at"]) is int
+                and fact["observed_at"] > prior["observed_at"]
+            )
+            if not newer_allow and fact["observed_state"] != "DENY":
                 facts["authorization"] = {
-                    **prior_denials[ident], "state": "UNKNOWN", "bound": False, "observed_state": "DENY",
+                    **prior, "state": "UNKNOWN", "bound": False, "observed_state": "DENY",
                 }
         capabilities[ident] = {
             "id": ident, "connector": connector, "kind": kind, "name": name,
@@ -610,7 +617,9 @@ def prepare_catalog_manager_request(
         catalog.get("schema") == "IRONMAN_CAPABILITY_CATALOG_V1"
         and catalog.get("classification") == "SYNTHETIC"
         and catalog.get("authority") == "ADVISORY_ONLY"
-        and _text(request_text), "CATALOG_MANAGER_INPUT_INVALID",
+        and _text(request_text) and _text(agent_ref)
+        and re.fullmatch(r"manager@[1-9][0-9]*", agent_ref) is not None,
+        "CATALOG_MANAGER_INPUT_INVALID",
     )
     checked_at = catalog["as_of"] if now is None else now
     _require(type(checked_at) is int and checked_at >= catalog["as_of"], "CATALOG_SEARCH_INVALID")
@@ -635,7 +644,8 @@ def prepare_catalog_manager_request(
     for ident in sorted(candidate_ids):
         row = rows[ident]
         exposed = row["observations"]["exposed"]
-        current = exposed["state"] == "OBSERVED" and _fresh(exposed, checked_at, catalog["max_age_seconds"])
+        exposed_fresh = "observed_at" in exposed and _fresh(exposed, checked_at, catalog["max_age_seconds"])
+        current = exposed["state"] == "OBSERVED" and exposed_fresh
         descriptor = exposed["descriptor"] if current else {}
         source = row["observations"]["source"]
         source_current = source["state"] == "OBSERVED" and _fresh(source, checked_at, catalog["max_age_seconds"])
@@ -643,7 +653,7 @@ def prepare_catalog_manager_request(
         blockers = _route_blockers(row, now=checked_at, max_age=catalog["max_age_seconds"])
         statement = {
             "name": row["name"], "connector": row["connector"], "kind": row["kind"],
-            "exposure": "OBSERVED" if current else "UNKNOWN",
+            "exposure": exposed["state"] if exposed_fresh else "UNKNOWN",
             "schema_fields": row["exposed_schema_fields"] if current else None,
             "description": descriptor.get("description"),
             "inputSchema": descriptor.get("inputSchema"),
@@ -667,6 +677,8 @@ def prepare_catalog_manager_request(
     if query is not None:
         summary = {
             "query": query, "matches": len(matches),
+            "project": catalog["project"], "scope_ref": catalog["scope_ref"],
+            "principal_sha256": _digest(catalog["principal"]),
             "coverage": [{"connector": entry["connector"], "stage": entry["stage"],
                           "complete": entry["complete"] and _fresh(entry, checked_at, catalog["max_age_seconds"])}
                          for entry in catalog["inventory_evidence"]],
