@@ -329,3 +329,24 @@ A verified preview receipt still requires deterministic presentation of its
 exact state, not an AI assertion of provider success. Independent semantic
 review, new-case tests, resource measurements, egress proof, and release gates
 remain mandatory before real-data or production use.
+
+## Dynamic discovery candidate (GLOBAL architecture, 2026-12-12)
+
+The existing Manager now has a pure host-side compiler in
+`ironman_capability_catalog.py`. It consumes paginated MCP tools/list results
+and source/deployed/exposed observations, retains scope, revision, evidence and
+freshness, detects descriptor/description/revision drift, and distinguishes
+unknown or partial observations from a complete list. The existing agent
+registry is reused, with explicit evidenced links to discovered capabilities.
+Definition is not activation: a definition is linked to a discovered agent
+runtime only through an explicit binding to its definition digest. Discovered
+agents may be proposed as specialists, independently of local definitions.
+Scope authorization and verification are separate
+observations bound to the principal, project, scope, deployed/exposed revision
+and schema digest. No catalog result grants authority. The discovered inventory
+(or a host-selected subset) projects to the existing typed Manager routing
+contract; an opaque, stale,
+contradictory or denied tool is not selectable. No new execution path or store.
+The PR62 generic-schema/move_to_date regression is synthetic, not a provider call.
+Live collection, deployment attestation, identity and independent review remain
+open; existing synthetic-only inference restrictions are unchanged.

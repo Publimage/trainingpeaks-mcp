@@ -1,0 +1,201 @@
+"""Discovery/Manager regression using synthetic metadata only."""
+from pathlib import Path
+
+import pytest
+
+from scripts.ironman_jobs.ironman_capability_catalog import (
+    capability_id,
+    collect_mcp_tools,
+    compile_capability_catalog,
+    prepare_catalog_manager_request,
+)
+from scripts.ironman_jobs.ironman_model_inference import _object
+
+DATA = Path(__file__).parents[1] / "data"
+PROJECT = "fixture.project"
+PRINCIPAL = "fixture.reader"
+SCOPE = "fixture.scope"
+NOW = 100
+SCHEMA = {"type": "object", "properties": {"move_to_date": {"type": "string"}}}
+GENERIC = {"type": "object", "additionalProperties": True}
+
+
+def item(name="move", schema=None, kind="tool", description="Move an item"):
+    return {"kind": kind, "name": name, "description": description,
+            "inputSchema": SCHEMA if schema is None else schema}
+
+
+def snapshot(stage, items, *, connector="fixture", revision="r1", complete=True, at=NOW):
+    return {"project": PROJECT, "principal": PRINCIPAL, "connector": connector,
+            "stage": stage, "revision": revision, "observed_at": at,
+            "evidence_ref": "fixture:" + stage, "complete": complete, "items": items}
+
+
+def compile_(snapshots, *, bindings=None, assessments=None, **overrides):
+    args = {"project": PROJECT, "principal": PRINCIPAL, "scope_ref": SCOPE,
+            "now": NOW, "max_age_seconds": 10, "snapshots": snapshots,
+            "agent_registry": _object((DATA / "ironman_manager_agents_v1.json").read_bytes()),
+            "bindings": bindings or [], "assessments": assessments or [], "classification": "SYNTHETIC"}
+    return compile_capability_catalog(**{**args, **overrides})
+
+
+def route(catalog, ids):
+    request = prepare_catalog_manager_request(
+        data_dir=DATA, request_id="fixture-catalog", request_text="Move an item",
+        catalog=catalog, candidate_ids=ids,
+    )
+    return request.payload["context"]["routing_catalog"]
+
+
+def test_mcp_cursor_pages_and_partial():
+    first = {"cursor": None, "result": {"tools": [{"name": "a", "inputSchema": SCHEMA}], "nextCursor": "b"}}
+    final = {"cursor": "b", "result": {"tools": [{"name": "b", "inputSchema": SCHEMA}]}}
+    assert not collect_mcp_tools([first])["complete"]
+    assert collect_mcp_tools([first, final])["complete"]
+    assert [x["name"] for x in collect_mcp_tools([first, final])["items"]] == ["a", "b"]
+    with pytest.raises(ValueError, match="CURSOR_MISMATCH"):
+        collect_mcp_tools([final])
+    with pytest.raises(ValueError, match="DUPLICATE_TOOL"):
+        collect_mcp_tools([first, {"cursor": "b", "result": {"tools": [{"name": "a"}]}}])
+
+
+def test_empty_pages_are_not_complete():
+    assert collect_mcp_tools([]) == {"items": [], "complete": False}
+
+
+def test_dynamic_inventory_and_agent_registry_no_fixed_number():
+    a = snapshot("exposed", [item("one"), item("two")])
+    b = snapshot("exposed", [item("one")], connector="second")
+    result = compile_([a, b])
+    ids = [row["id"] for row in result["capabilities"]]
+    assert len(ids) == len(set(ids)) == 3
+    registry = _object((DATA / "ironman_manager_agents_v1.json").read_bytes())
+    assert {row["agent_ref"] for row in result["agents"]} == {a["agent_ref"] for a in registry["agents"]}
+    assert all(row["availability"] == "UNKNOWN" for row in result["agents"])
+    assert all(row["authorization"]["state"] == "UNKNOWN" for row in result["capabilities"])
+    assert len(route(result, ids)) == 3
+
+
+@pytest.mark.parametrize("name,parameter", [("tp_update_strength_workout", "move_to_date"), ("rename", "new_name")])
+def test_generic_exposure_is_not_absent_implementation(name, parameter):
+    expected = item(name, {"type": "object", "properties": {parameter: {"type": "string"}}})
+    result = compile_([snapshot("source", [expected]), snapshot("exposed", [item(name, GENERIC)])])
+    row = result["capabilities"][0]
+    assert row["observations"]["source"]["state"] == "OBSERVED"
+    assert row["observations"]["exposed"]["state"] == "OBSERVED"
+    assert row["exposed_schema_fields"] is None
+    assert row["drift"] == ["OPAQUE_SCHEMA", "SCHEMA_MISMATCH"]
+    assert route(result, [row["id"]]) == []
+
+
+@pytest.mark.parametrize("complete,at,state", [(True, NOW, "NOT_LISTED"), (False, NOW, "UNKNOWN"),
+                                               (True, NOW - 11, "UNKNOWN"), (True, NOW + 1, "UNKNOWN")])
+def test_absence_requires_fresh_complete_observation(complete, at, state):
+    result = compile_([snapshot("source", [item()]), snapshot("exposed", [], complete=complete, at=at)])
+    row = result["capabilities"][0]
+    assert row["observations"]["exposed"]["state"] == state
+    assert route(result, [row["id"]]) == []
+
+
+def test_description_and_revision_drift_are_distinct():
+    result = compile_([snapshot("source", [item()]), snapshot("deployed", [item()], revision="r2"),
+                       snapshot("exposed", [item(description="Other")], revision="r2")])
+    row = result["capabilities"][0]
+    assert row["drift"] == ["DESCRIPTION_MISMATCH", "REVISION_MISMATCH"]
+    assert route(result, [row["id"]]) == []
+
+
+def test_claims_bound_to_exact_scope_revision_and_schema():
+    snapshots = [snapshot(stage, [item()]) for stage in ("source", "deployed", "exposed")]
+    row = compile_(snapshots)["capabilities"][0]
+    claim = {"project": PROJECT, "principal": PRINCIPAL, "scope_ref": SCOPE,
+             "capability_id": row["id"], "revision": "r1",
+             "schema_sha256": row["observations"]["exposed"]["descriptor"]["schema_sha256"],
+             "kind": "authorization", "state": "ALLOW", "observed_at": NOW,
+             "evidence_ref": "fixture:policy"}
+    passed = {**claim, "kind": "verification", "state": "PASS"}
+    verified = compile_(snapshots, assessments=[claim, passed])["capabilities"][0]
+    assert verified["authorization"]["state"] == "ALLOW"
+    assert verified["verification"]["state"] == "PASS"
+    for delta in ({"revision": "old"}, {"schema_sha256": "wrong"}, {"observed_at": NOW - 11}):
+        stale = compile_(snapshots, assessments=[{**claim, **delta}])["capabilities"][0]
+        assert stale["authorization"]["state"] == "UNKNOWN"
+    denied = compile_(snapshots, assessments=[{**claim, "state": "DENY"}])
+    assert route(denied, [row["id"]]) == []
+
+
+def test_agent_binding_reuses_versioned_registry():
+    ident = capability_id(PROJECT, "fixture", "tool", "move")
+    binding = {"agent_ref": "manager@3", "capability": "propose_route",
+               "capability_id": ident, "evidence_ref": "fixture:mapping"}
+    result = compile_([snapshot("exposed", [item()])], bindings=[binding])
+    agent = next(a for a in result["agents"] if a["agent_ref"] == "manager@3")
+    assert agent["bindings"] == [binding]
+    assert agent["availability"] == "UNKNOWN"
+    with pytest.raises(ValueError, match="BINDING_INVALID"):
+        compile_([snapshot("exposed", [item()])], bindings=[{**binding, "capability": "invented"}])
+
+
+def test_project_identity_and_scope_are_not_transferable():
+    with pytest.raises(ValueError, match="SNAPSHOT_INVALID"):
+        compile_([{**snapshot("exposed", [item()]), "project": "other"}])
+    with pytest.raises(ValueError, match="SNAPSHOT_INVALID"):
+        compile_([{**snapshot("exposed", [item()]), "principal": "other"}])
+    with pytest.raises(ValueError, match="SYNTHETIC_ONLY"):
+        compile_([], classification="REAL")
+
+
+def test_duplicates_and_unknown_candidates_rejected():
+    obs = snapshot("exposed", [item()])
+    with pytest.raises(ValueError, match="DUPLICATE_SNAPSHOT"):
+        compile_([obs, obs])
+    with pytest.raises(ValueError, match="DUPLICATE_ITEM"):
+        compile_([snapshot("exposed", [item(), item()])])
+    with pytest.raises(ValueError, match="CANDIDATE_INVALID"):
+        route(compile_([obs]), ["invented"])
+
+
+def test_stale_exposure_cannot_be_a_candidate():
+    result = compile_([snapshot("exposed", [item()], at=NOW - 11)])
+    assert route(result, [result["capabilities"][0]["id"]]) == []
+
+
+def test_runtime_agent_binding_distinguishes_definition_from_discovery():
+    obs = snapshot("exposed", [item("runtime.specialist", kind="agent")])
+    first = compile_([obs])
+    agent = next(a for a in first["agents"] if a["agent_ref"] == "coaching-radar@1")
+    ident = first["discovered_agent_ids"][0]
+    assert agent["availability"] == "UNKNOWN"
+    binding = {"agent_ref": agent["agent_ref"], "capability_id": ident,
+               "definition_sha256": agent["definition_sha256"], "evidence_ref": "fixture:binding"}
+    result = compile_([obs], agent_runtime_bindings=[binding])
+    matched = next(a for a in result["agents"] if a["agent_ref"] == agent["agent_ref"])
+    assert matched["availability"] == "OBSERVED"
+    assert matched["runtime_bindings"][0]["capability_id"] == ident
+    assert route(result, [ident])[0]["kind"] == "specialist"
+    stale = compile_([snapshot("exposed", [item("runtime.specialist", kind="agent")], at=NOW - 11)],
+                     agent_runtime_bindings=[binding])
+    assert next(a for a in stale["agents"] if a["agent_ref"] == agent["agent_ref"])["availability"] == "UNKNOWN"
+    assert route(stale, [ident]) == []
+    with pytest.raises(ValueError, match="RUNTIME_BINDING_INVALID"):
+        compile_([obs], agent_runtime_bindings=[{**binding, "definition_sha256": "wrong"}])
+
+
+def test_default_manager_candidates_use_discovered_inventory():
+    result = compile_([snapshot("exposed", [item("a"), item("b")])])
+    request = prepare_catalog_manager_request(
+        data_dir=DATA, request_id="fixture-dynamic", request_text="Find a procedure",
+        catalog=result,
+    )
+    assert {r["id"] for r in request.payload["context"]["routing_catalog"]} == {
+        r["id"] for r in result["capabilities"]
+    }
+
+
+def test_complete_source_and_deployed_inventory_mismatch():
+    result = compile_([snapshot("source", [item("expected")]), snapshot("deployed", []),
+                       snapshot("exposed", [item("different")])])
+    rows = {row["name"]: row for row in result["capabilities"]}
+    assert "SOURCE_NOT_DEPLOYED" in rows["expected"]["drift"]
+    assert "EXPOSED_NOT_IN_SOURCE" in rows["different"]["drift"]
+    assert route(result, [row["id"] for row in rows.values()]) == []
