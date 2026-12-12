@@ -14,9 +14,10 @@ from scripts.ironman_jobs.ironman_advisory_journal import (
     CODES, MODEL_REF, AdvisoryInferenceJournal, create_advisory_task,
 )
 from scripts.ironman_jobs.ironman_authorization import Principal, require
-from scripts.ironman_jobs.ironman_dynamic_request_store import DraftStore, TOKEN
+from scripts.ironman_jobs.ironman_capability_catalog import prepare_catalog_manager_request
+from scripts.ironman_jobs.ironman_dynamic_request_store import DraftStore, TOKEN, canonical
 from scripts.ironman_jobs.ironman_model_inference import (
-    InferenceAdapter, LocalOllamaAdapter, _canonical, prepare_agent_request,
+    InferenceAdapter, InferenceRequest, LocalOllamaAdapter, _canonical, prepare_agent_request,
 )
 from tp_mcp.operator_runtime import valid_advisory_manifest
 
@@ -46,11 +47,44 @@ def prepare_owned_fixture(
         data_dir=data_dir, request_id=request_id, agent_ref=agent_ref,
         classification="SYNTHETIC", context=context,
     )
+    return _store_owned_request(store, request_key=request_key, request=request)
+
+
+def _store_owned_request(
+    store: DraftStore, *, request_key: str, request: InferenceRequest,
+) -> dict[str, Any]:
     receipt = AdvisoryInferenceJournal(store).prepare(request)
     return {
         "schema": "IRONMAN_ADVISORY_RESUME_V1", "request_key": request_key,
-        "request_id": request_id, "request_sha256": receipt["request_sha256"],
+        "request_id": request.request_id, "request_sha256": receipt["request_sha256"],
     }
+
+
+def prepare_owned_catalog_fixture(
+    store: DraftStore, *, data_dir: Path, issuer: str, subject: str,
+    request_key: str, project: str, scope_ref: str, catalog: dict[str, Any],
+    request_text: str, query: str, now: int, intent_bindings: list[dict[str, Any]] | None = None,
+    agent_ref: str = "manager@3",
+) -> dict[str, Any]:
+    """Trusted host only: freeze a synthetic catalog lookup in the existing journal.
+
+    The caller independently establishes identity and classification. This is
+    not a remote input format or a grant. Real connector metadata remains
+    excluded from inference. An exact replay keeps the original selector;
+    a changed search result needs a newly reviewed request key.
+    """
+    request_id = owned_request_id(issuer, subject, request_key)
+    require(
+        type(catalog) is dict and catalog.get("classification") == "SYNTHETIC"
+        and catalog.get("principal") == canonical([issuer, subject])
+        and catalog.get("project") == project and catalog.get("scope_ref") == scope_ref,
+        "ADVISORY_CATALOG_SCOPE_INVALID",
+    )
+    request = prepare_catalog_manager_request(
+        data_dir=data_dir, request_id=request_id, request_text=request_text, catalog=catalog,
+        now=now, query=query, intent_bindings=intent_bindings, agent_ref=agent_ref,
+    )
+    return _store_owned_request(store, request_key=request_key, request=request)
 
 
 def validate_advisory_result(manifest: dict, result: dict, *, published: bool = False) -> None:

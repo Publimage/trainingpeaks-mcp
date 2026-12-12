@@ -380,3 +380,17 @@ returns current matching evidence and blockers, including opaque, denied or
 inactive capabilities; expired observations do not count as matches. No new
 semantic index or persisted mapping registry. Route
 candidate is advisory, never authorization. Inference remains synthetic-only.
+
+### Catalog lookup to the existing durable advisory request
+
+`prepare_owned_catalog_fixture` is a host-only synthetic preparation path,
+not a new MCP command, deployment or store. The existing owner namespace
+(issuer/subject), project and scope must match the catalog. It runs the
+existing search and typed Manager projection, rechecks freshness at selection
+time, retains the matched evidence/coverage and freezes the result through
+the same AdvisoryInferenceJournal in DraftStore. An exact replay reuses the
+selector and terminal receipt. A changed input under the same request key
+stops on the existing digest mismatch. A search result is never a grant;
+expired capabilities and denied routes are not eligible. Live metadata is
+still excluded from model inference. Tests use synthetic inputs and a fake
+model, with actual SQLite state and no provider tool calls.

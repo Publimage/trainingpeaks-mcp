@@ -4,10 +4,14 @@ from pathlib import Path
 import pytest
 
 from scripts.ironman_jobs.ironman_advisory_operator import (
-    configured_advisory_runner, owned_advisory_runner, prepare_owned_fixture, validate_advisory_result,
+    configured_advisory_runner, owned_advisory_runner, prepare_owned_catalog_fixture,
+    prepare_owned_fixture, validate_advisory_result,
 )
 from scripts.ironman_jobs.ironman_authorization import Principal
-from scripts.ironman_jobs.ironman_dynamic_request_store import DraftStore
+from scripts.ironman_jobs.ironman_advisory_journal import AdvisoryInferenceJournal
+from scripts.ironman_jobs.ironman_capability_catalog import compile_capability_catalog, prepare_catalog_manager_request
+from scripts.ironman_jobs.ironman_model_inference import _canonical, _object
+from scripts.ironman_jobs.ironman_dynamic_request_store import DraftStop, DraftStore, canonical
 from tp_mcp.operator_runtime import OperatorBindings, bind_operator_runtime, dispatch_operator_request
 from test_ironman_advisory_journal import Fake
 
@@ -121,3 +125,107 @@ def test_expected_digest_is_checked_inside_bound_task_before_inference(prepared)
     with pytest.raises(DraftStop, match="ADVISORY_REQUEST_DIGEST_MISMATCH"):
         task.fn(selector["request_id"])
     assert fake.calls == 0
+
+
+def _catalog_fixture():
+    owner = canonical([ISSUER, "owner"])
+    return compile_capability_catalog(
+        project="fixture.project", principal=owner, scope_ref="fixture.scope", now=100,
+        max_age_seconds=10, classification="SYNTHETIC", bindings=[], assessments=[],
+        agent_registry=_object((DATA / "ironman_manager_agents_v1.json").read_bytes()),
+        snapshots=[{
+            "project": "fixture.project", "principal": owner, "connector": "fixture",
+            "stage": "exposed", "revision": None, "observed_at": 100,
+            "evidence_ref": "fixture:list", "complete": True,
+            "items": [
+                {"kind": "tool", "name": "move_session", "description": "Move session",
+                 "inputSchema": {"type": "object", "properties": {"move_to_date": {"type": "string"}}}},
+                {"kind": "tool", "name": "unrelated", "description": "Read notes",
+                 "inputSchema": {"type": "object", "properties": {"note_id": {"type": "string"}}}},
+            ],
+        }],
+    )
+
+
+def _catalog_arguments(catalog):
+    return dict(data_dir=DATA, issuer=ISSUER, subject="owner", request_key="fixture-catalog",
+                project="fixture.project", scope_ref="fixture.scope", catalog=catalog,
+                request_text="Find the move capability", query="move_to_date", now=100)
+
+
+def test_discovery_to_existing_journal_and_replay(tmp_path):
+    catalog = _catalog_fixture()
+    args = _catalog_arguments(catalog)
+    path = tmp_path / "drafts.sqlite3"
+    store = DraftStore(path)
+    try:
+        selector = prepare_owned_catalog_fixture(store, **args)
+        assert prepare_owned_catalog_fixture(store, **args) == selector
+        request = prepare_catalog_manager_request(
+            data_dir=DATA, request_id=selector["request_id"], request_text=args["request_text"],
+            catalog=catalog, query=args["query"], now=args["now"],
+        )
+        routes = request.payload["context"]["routing_catalog"]
+        assert len(routes) == 1
+        assert routes[0]["id"] == next(r["id"] for r in catalog["capabilities"] if r["name"] == "move_session")
+        journal = AdvisoryInferenceJournal(store)
+        assert journal.status(selector["request_id"])["state"] == "PENDING"
+        model = Fake(_canonical({
+            "schema": "IRONMAN_MANAGER_PROPOSAL_V1", "authority": "ADVISORY_ONLY",
+            "action": "route", "target_hint": routes[0]["id"], "evidence_refs": routes[0]["evidence_refs"],
+            "rationale": "Matches the requested parameter.", "uncertainty": "Authorization unknown.", "questions": [],
+        }))
+        receipt = journal.resume(selector["request_id"], adapter=model, model_ref="fixture")
+        validate_advisory_result(selector, receipt)
+        assert receipt["state"] == "PROPOSAL_READY" and model.calls == 1
+        assert receipt["provider_writes"] == 0 and not receipt["execution_authorized"]
+        with pytest.raises(DraftStop, match="ADVISORY_REQUEST_DRIFT"):
+            prepare_owned_catalog_fixture(store, **{**args, "now": 111})
+    finally:
+        store.close()
+
+    store = DraftStore(path)
+    try:
+        replay_model = Fake(RuntimeError("must not be called"))
+        replay = AdvisoryInferenceJournal(store).resume(
+            selector["request_id"], adapter=replay_model, model_ref="fixture",
+        )
+        assert replay["reused"] and replay["proposal"] == receipt["proposal"] and replay_model.calls == 0
+        assert store.db.execute("SELECT COUNT(*) FROM advisory_inference_requests_v1").fetchone()[0] == 1
+        assert store.db.execute("SELECT COUNT(*) FROM advisory_inference_attempts_v1").fetchone()[0] == 1
+        assert store.db.execute("SELECT COUNT(*) FROM preview_approvals").fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("changes", [
+    {"project": "another.project"}, {"scope_ref": "another.scope"},
+    {"principal": canonical([ISSUER, "another-owner"])}, {"classification": "CONNECTOR_METADATA"},
+])
+def test_catalog_scope_and_classification_rejected_before_journal(tmp_path, changes):
+    catalog = {**_catalog_fixture(), **changes}
+    store = DraftStore(tmp_path / "drafts.sqlite3")
+    try:
+        with pytest.raises(PermissionError, match="ADVISORY_CATALOG_SCOPE_INVALID"):
+            prepare_owned_catalog_fixture(store, **_catalog_arguments(catalog))
+        assert store.db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name='advisory_inference_requests_v1'"
+        ).fetchone()[0] == 0
+    finally:
+        store.close()
+
+
+def test_expired_catalog_cannot_admit_old_candidate(tmp_path):
+    catalog = _catalog_fixture()
+    args = {**_catalog_arguments(catalog), "now": 111}
+    store = DraftStore(tmp_path / "drafts.sqlite3")
+    try:
+        selector = prepare_owned_catalog_fixture(store, **args)
+        request = prepare_catalog_manager_request(
+            data_dir=DATA, request_id=selector["request_id"], request_text=args["request_text"],
+            catalog=catalog, query=args["query"], now=args["now"],
+        )
+        assert request.payload["context"]["routing_catalog"] == []
+        assert "route" not in request.output_schema["properties"]["action"]["enum"]
+    finally:
+        store.close()

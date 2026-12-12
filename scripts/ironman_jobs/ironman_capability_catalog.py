@@ -597,6 +597,8 @@ def search_capabilities(
 def prepare_catalog_manager_request(
     *, data_dir: Path, request_id: str, request_text: str, catalog: dict[str, Any],
     candidate_ids: list[str] | None = None, agent_ref: str = "manager@3",
+    now: int | None = None, query: str | None = None,
+    intent_bindings: list[dict[str, Any]] | None = None,
 ) -> InferenceRequest:
     """Project explicit host-selected candidates into the existing manager@3 contract.
 
@@ -610,9 +612,19 @@ def prepare_catalog_manager_request(
         and catalog.get("authority") == "ADVISORY_ONLY"
         and _text(request_text), "CATALOG_MANAGER_INPUT_INVALID",
     )
+    checked_at = catalog["as_of"] if now is None else now
+    _require(type(checked_at) is int and checked_at >= catalog["as_of"], "CATALOG_SEARCH_INVALID")
+    _require(query is not None or not intent_bindings, "CATALOG_INTENT_QUERY_REQUIRED")
     rows = {row["id"]: row for row in catalog["capabilities"]}
     _require(len(rows) == len(catalog["capabilities"]), "CATALOG_DUPLICATE_ITEM")
-    if candidate_ids is None:
+    matches: dict[str, dict[str, Any]] = {}
+    if query is not None:
+        _require(candidate_ids is None, "CATALOG_CANDIDATE_QUERY_CONFLICT")
+        matches = {hit["id"]: hit for hit in search_capabilities(
+            catalog, query=query, now=checked_at, intent_bindings=intent_bindings,
+        )}
+        candidate_ids = list(matches)
+    elif candidate_ids is None:
         candidate_ids = list(rows)
     _require(
         all(_text(ident) and ident in rows for ident in candidate_ids)
@@ -623,19 +635,45 @@ def prepare_catalog_manager_request(
     for ident in sorted(candidate_ids):
         row = rows[ident]
         exposed = row["observations"]["exposed"]
-        ref = "catalog:" + _digest(row)
-        evidence.append({"ref": ref, "statement": _canonical({
+        current = exposed["state"] == "OBSERVED" and _fresh(exposed, checked_at, catalog["max_age_seconds"])
+        descriptor = exposed["descriptor"] if current else {}
+        source = row["observations"]["source"]
+        source_current = source["state"] == "OBSERVED" and _fresh(source, checked_at, catalog["max_age_seconds"])
+        source_desc = source["descriptor"] if source_current else {}
+        blockers = _route_blockers(row, now=checked_at, max_age=catalog["max_age_seconds"])
+        statement = {
             "name": row["name"], "connector": row["connector"], "kind": row["kind"],
-            "exposure": exposed["state"], "schema_fields": row["exposed_schema_fields"],
-            "description": (exposed.get("descriptor") or {}).get("description"),
-            "inputSchema": (exposed.get("descriptor") or {}).get("inputSchema"),
-            "source_findings": row["source_findings"],
-            "drift": row["drift"], "authorization": row["authorization"]["state"],
-            "verification": row["verification"]["state"],
-        }).decode("utf-8")})
-        if not _route_blockers(row, now=catalog["as_of"], max_age=catalog["max_age_seconds"]):
+            "exposure": "OBSERVED" if current else "UNKNOWN",
+            "schema_fields": row["exposed_schema_fields"] if current else None,
+            "description": descriptor.get("description"),
+            "inputSchema": descriptor.get("inputSchema"),
+            "source_description": source_desc.get("description"),
+            "source_schema_fields": _schema_fields(source_desc) if source_current else None,
+            "source_findings": row["source_findings"] if source_current else [],
+            "drift": row["drift"], "blockers": blockers,
+            "authorization": _current_assessment(
+                row, "authorization", now=checked_at, max_age=catalog["max_age_seconds"],
+            ),
+            "verification": _current_assessment(
+                row, "verification", now=checked_at, max_age=catalog["max_age_seconds"],
+            ),
+            "search_match": matches.get(ident),
+        }
+        ref = "catalog:" + _digest({"row": row, "statement": statement})
+        evidence.append({"ref": ref, "statement": _canonical(statement).decode("utf-8")})
+        if not blockers:
             kind = "specialist" if row["kind"] == "agent" else "procedure"
             routes.append({"id": ident, "kind": kind, "evidence_refs": [ref]})
+    if query is not None:
+        summary = {
+            "query": query, "matches": len(matches),
+            "coverage": [{"connector": entry["connector"], "stage": entry["stage"],
+                          "complete": entry["complete"] and _fresh(entry, checked_at, catalog["max_age_seconds"])}
+                         for entry in catalog["inventory_evidence"]],
+            "note": "Search results are not proof of global absence, permission or execution.",
+        }
+        evidence.append({"ref": "catalog-search:" + _digest(summary),
+                         "statement": _canonical(summary).decode("utf-8")})
     return prepare_agent_request(
         data_dir=data_dir, request_id=request_id, agent_ref=agent_ref,
         classification="SYNTHETIC", context={
