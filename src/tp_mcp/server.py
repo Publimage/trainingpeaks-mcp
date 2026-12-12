@@ -840,15 +840,14 @@ TOOLS = [
         name="tp_create_training_plan",
         description=("EXPERIMENTAL: create one private, unpriced [MCP TEST] Training Plan. "
                      "Ordinary lab plans are 1-2 weeks; the exact named Intermediate "
-                     "archive pilot may be 24 weeks starting 2027-01-04. "
+                     "archive pilot may be 24 weeks. Plans use relative weeks and days. "
                      "No athlete calendar writes; never retry ambiguous POST."),
         input_schema={
             "type": "object",
             "properties": {
                 "title": {"type": "string", "description": "Private lab plan title starting with [MCP TEST]"},
-                "start_date": {"type": "string", "description": "Optional legacy TrainingPeaks coordinate, Monday YYYY-MM-DD. Omit for relative plans."},
                 "week_count": {"type": "integer", "minimum": 1, "maximum": 24,
-                               "description": "1-2 for ordinary private lab plans; 24 only for the locked [MCP TEST] IRONMAN Intermediate 24W - Archive Pilot, anchored 2027-01-04"},
+                               "description": "1-2 for ordinary private lab plans; 24 only for the locked [MCP TEST] IRONMAN Intermediate 24W - Archive Pilot"},
                 "description": {"type": "string"},
             },
             "required": ["title"],
