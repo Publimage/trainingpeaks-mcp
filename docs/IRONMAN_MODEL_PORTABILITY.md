@@ -362,3 +362,21 @@ observations, failures are explicit. n8n lists are normalized using stable IDs,
 MCP visibility, publication metadata and unknown input schema; no workflow or
 agent is executed. CONNECTOR_METADATA permits deterministic catalog compilation
 only, not inference or dispatch. Real data and production gates are unchanged.
+
+### Refresh and lookup from an existing authenticated SDK client
+
+`snapshot_from_mcp_session` uses only the connected client's tools/list and
+normalizes its wire results; the caller retains authentication and revision
+provenance. No new endpoint or session credentials. The local protocol test
+uses the installed MCP SDK against an in-process server with provider handlers
+blocked. A subsequent compilation can pass previous_catalog to retain only
+old identities for removal/partial-refresh reporting; current evidence and
+policy assessments must be supplied again by their existing owners. Prior
+explicit denial is a conservative blocker until a fresh bound allow replaces
+it; no prior positive claim is carried into a new observation.
+`search_capabilities` matches names, descriptions and parameters and optional
+reviewed intent aliases bound to the current descriptor digest and scope. It
+returns current matching evidence and blockers, including opaque, denied or
+inactive capabilities; expired observations do not count as matches. No new
+semantic index or persisted mapping registry. Route
+candidate is advisory, never authorization. Inference remains synthetic-only.

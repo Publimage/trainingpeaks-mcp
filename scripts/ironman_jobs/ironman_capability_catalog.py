@@ -7,6 +7,7 @@ trusted host; a digest identifies metadata, not proof of its authenticity.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from datetime import datetime
@@ -99,6 +100,27 @@ async def discover_mcp_tools(
             break
         cursor = result["nextCursor"]
     return collected
+
+
+async def snapshot_from_mcp_session(
+    session: Any, *, project: str, principal: str, connector: str,
+    observed_at: int, evidence_ref: str, page_budget: int, revision: str | None = None,
+) -> dict[str, Any]:
+    """Collect raw MCP descriptors through an already connected SDK client.
+
+    The host supplies the authenticated session, scope and any independently
+    verified revision. No endpoint, credentials, initialization or tool calls.
+    """
+    async def page(cursor: str | None) -> dict[str, Any]:
+        result = await session.list_tools() if cursor is None else await session.list_tools(cursor=cursor)
+        return result.model_dump(by_alias=True, exclude_none=True, mode="json")
+
+    inventory = await discover_mcp_tools(page, page_budget=page_budget)
+    return {
+        "project": project, "principal": principal, "connector": connector, "stage": "exposed",
+        "revision": revision, "observed_at": observed_at, "evidence_ref": evidence_ref,
+        **inventory,
+    }
 
 
 def _observation_epoch(value: Any) -> int:
@@ -221,6 +243,7 @@ def compile_capability_catalog(
     snapshots: list[dict[str, Any]], agent_registry: dict[str, Any],
     bindings: list[dict[str, Any]], assessments: list[dict[str, Any]],
     classification: str, agent_runtime_bindings: list[dict[str, Any]] | None = None,
+    previous_catalog: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reconcile observations for ONE project/principal/scope, without I/O.
 
@@ -237,6 +260,35 @@ def compile_capability_catalog(
     )
     inventories: dict[tuple[str, str], dict[str, Any]] = {}
     identities: set[tuple[str, str, str]] = set()
+    prior_denials: dict[str, dict[str, Any]] = {}
+    if previous_catalog is not None:
+        # Keep names to detect removal or incomplete refresh. Never carry old
+        # descriptors, positive claims, revision or freshness into a new observation.
+        # A previous denial remains a blocker until a newly bound allow supersedes it.
+        _require(
+            type(previous_catalog) is dict
+            and previous_catalog.get("schema") == "IRONMAN_CAPABILITY_CATALOG_V1"
+            and previous_catalog.get("authority") == "ADVISORY_ONLY"
+            and previous_catalog.get("project") == project and previous_catalog.get("principal") == principal
+            and previous_catalog.get("scope_ref") == scope_ref
+            and previous_catalog.get("classification") == classification
+            and type(previous_catalog.get("as_of")) is int and previous_catalog["as_of"] <= now
+            and type(previous_catalog.get("capabilities")) is list,
+            "CATALOG_REFRESH_SCOPE_INVALID",
+        )
+        for old in previous_catalog["capabilities"]:
+            _require(
+                type(old) is dict and _text(old.get("connector")) and _text(old.get("name"))
+                and old.get("kind") in ("tool", "workflow", "agent")
+                and old.get("id") == capability_id(project, old["connector"], old["kind"], old["name"]),
+                "CATALOG_REFRESH_ID_INVALID",
+            )
+            identities.add((old["connector"], old["kind"], old["name"]))
+            prior = old.get("authorization", {})
+            if prior.get("observed_state") == "DENY":
+                prior_denials[old["id"]] = {
+                    "evidence_ref": prior.get("evidence_ref"), "observed_at": prior.get("observed_at"),
+                }
     for snapshot in snapshots:
         _require(
             type(snapshot) is dict and set(snapshot) - {"audit"} == {
@@ -357,6 +409,11 @@ def compile_capability_catalog(
                 "observed_state": claim["state"] if claim is not None else None,
                 "observed_at": claim["observed_at"] if claim is not None else None,
             }
+        if ident in prior_denials and facts["authorization"]["state"] != "ALLOW":
+            if facts["authorization"]["observed_state"] != "DENY":
+                facts["authorization"] = {
+                    **prior_denials[ident], "state": "UNKNOWN", "bound": False, "observed_state": "DENY",
+                }
         capabilities[ident] = {
             "id": ident, "connector": connector, "kind": kind, "name": name,
             "observations": observations, "drift": sorted(flags),
@@ -441,6 +498,102 @@ def compile_capability_catalog(
     }
 
 
+def _route_blockers(row: dict[str, Any], *, now: int, max_age: int) -> list[str]:
+    exposed = row["observations"]["exposed"]
+    reasons = list(row["drift"])
+    if exposed["state"] != "OBSERVED" or not _fresh(exposed, now, max_age):
+        reasons.append("EXPOSURE_UNKNOWN")
+    if row["exposed_schema_fields"] is None:
+        reasons.append("INPUT_SCHEMA_UNKNOWN")
+    if row["authorization"]["observed_state"] == "DENY":
+        reasons.append("AUTHORIZATION_DENIED")
+    if (exposed.get("descriptor") or {}).get("metadata", {}).get("active") is False:
+        reasons.append("INACTIVE")
+    if row["verification"]["observed_state"] == "FAIL":
+        reasons.append("VERIFICATION_FAILED")
+    return sorted(set(reasons))
+
+
+def _current_assessment(row: dict[str, Any], kind: str, *, now: int, max_age: int) -> str:
+    fact = row[kind]
+    at = fact.get("observed_at")
+    if (fact["bound"] and type(at) is int and 0 <= now - at <= max_age
+            and all(row["observations"][s]["state"] == "OBSERVED"
+                    and _fresh(row["observations"][s], now, max_age) for s in ("deployed", "exposed"))):
+        return fact["state"]
+    return "UNKNOWN"
+
+
+def _words(value: str) -> set[str]:
+    return set(re.findall(r"[^\W_]+", value.casefold()))
+
+
+def search_capabilities(
+    catalog: dict[str, Any], *, query: str, now: int,
+    intent_bindings: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministic discovery, not a permission check or semantic model.
+
+    Search current names, descriptions and parameter names across stages.
+    Reviewed intent aliases are optional host input, bound to the exact
+    current exposed descriptor digest and the same catalog scope. A match
+    can still be unavailable, opaque, drifted or unverified.
+    """
+    _require(
+        catalog.get("schema") == "IRONMAN_CAPABILITY_CATALOG_V1"
+        and catalog.get("authority") == "ADVISORY_ONLY" and _text(query)
+        and type(now) is int and now >= catalog["as_of"],
+        "CATALOG_SEARCH_INVALID",
+    )
+    terms = _words(query)
+    _require(bool(terms), "CATALOG_SEARCH_EMPTY")
+    rows = {r["id"]: r for r in catalog["capabilities"]}
+    matches: dict[str, list[str]] = {}
+    for binding in intent_bindings or []:
+        _require(
+            type(binding) is dict and set(binding) == {
+                "project", "principal", "scope_ref", "intent", "capability_id", "descriptor_sha256", "evidence_ref",
+            } and all(_text(v) for v in binding.values())
+            and all(binding[k] == catalog[k] for k in ("project", "principal", "scope_ref"))
+            and binding["capability_id"] in rows,
+            "CATALOG_INTENT_BINDING_INVALID",
+        )
+        row = rows[binding["capability_id"]]
+        exposed = row["observations"]["exposed"]
+        descriptor = exposed.get("descriptor")
+        if (exposed["state"] == "OBSERVED" and _fresh(exposed, now, catalog["max_age_seconds"])
+                and descriptor is not None and _digest(descriptor) == binding["descriptor_sha256"]
+                and _words(binding["intent"]) == terms):
+            matches.setdefault(row["id"], []).append(binding["evidence_ref"])
+
+    results = []
+    for row in rows.values():
+        fields = []
+        for stage, obs in row["observations"].items():
+            if obs["state"] != "OBSERVED" or not _fresh(obs, now, catalog["max_age_seconds"]):
+                continue
+            desc = obs["descriptor"]
+            values = [row["name"], desc["description"] or ""]
+            metadata = desc.get("metadata", {})
+            values += [metadata[k] for k in ("name", "title") if type(metadata.get(k)) is str]
+            values += _schema_fields(desc) or []
+            if terms <= _words(" ".join(values)):
+                fields.append(stage)
+        refs = sorted(set(matches.get(row["id"], [])))
+        if not fields and not refs:
+            continue
+        blockers = _route_blockers(row, now=now, max_age=catalog["max_age_seconds"])
+        results.append({
+            "id": row["id"], "name": row["name"], "kind": row["kind"], "connector": row["connector"],
+            "matched_stages": fields, "intent_evidence_refs": refs,
+            "route_candidate": not blockers, "blockers": blockers,
+            "authorization": _current_assessment(row, "authorization", now=now, max_age=catalog["max_age_seconds"]),
+            "verification": _current_assessment(row, "verification", now=now, max_age=catalog["max_age_seconds"]),
+            "authority": "ADVISORY_ONLY",
+        })
+    return sorted(results, key=lambda r: (not r["route_candidate"], not r["intent_evidence_refs"], r["id"]))
+
+
 def prepare_catalog_manager_request(
     *, data_dir: Path, request_id: str, request_text: str, catalog: dict[str, Any],
     candidate_ids: list[str] | None = None, agent_ref: str = "manager@3",
@@ -480,12 +633,7 @@ def prepare_catalog_manager_request(
             "drift": row["drift"], "authorization": row["authorization"]["state"],
             "verification": row["verification"]["state"],
         }).decode("utf-8")})
-        if (
-            exposed["state"] == "OBSERVED" and row["kind"] in ("tool", "workflow", "agent")
-            and row["exposed_schema_fields"] is not None and not row["drift"]
-            and row["authorization"]["observed_state"] != "DENY"
-            and (exposed.get("descriptor") or {}).get("metadata", {}).get("active") is not False
-        ):
+        if not _route_blockers(row, now=catalog["as_of"], max_age=catalog["max_age_seconds"]):
             kind = "specialist" if row["kind"] == "agent" else "procedure"
             routes.append({"id": ident, "kind": kind, "evidence_refs": [ref]})
     return prepare_agent_request(

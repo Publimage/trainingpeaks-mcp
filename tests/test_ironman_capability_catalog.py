@@ -9,10 +9,12 @@ from scripts.ironman_jobs.ironman_capability_catalog import (
     compile_capability_catalog,
     discover_mcp_tools,
     prepare_catalog_manager_request,
+    search_capabilities,
+    snapshot_from_mcp_session,
     snapshot_from_n8n_inventory,
     snapshot_from_tp_audit,
 )
-from scripts.ironman_jobs.ironman_model_inference import _object
+from scripts.ironman_jobs.ironman_model_inference import _canonical, _object, propose
 
 DATA = Path(__file__).parents[1] / "data"
 PROJECT = "fixture.project"
@@ -291,3 +293,119 @@ def test_denial_and_missing_deployment_cannot_be_misrepresented():
     deny = compile_([snapshot("exposed", [item()])],
                     assessments=[{**claim, "state": "DENY", "observed_at": NOW - 11}])
     assert route(deny, [row["id"]]) == []
+
+
+@pytest.mark.asyncio
+async def test_real_sdk_tools_list_no_provider_calls(monkeypatch):
+    from mcp import Client
+
+    from tp_mcp import server
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Catalog must never execute a provider tool")
+
+    for key in server._TOOL_HANDLERS:
+        monkeypatch.setitem(server._TOOL_HANDLERS, key, forbidden)
+    async with Client(server.server) as client:
+        obs = await snapshot_from_mcp_session(
+            client, project=PROJECT, principal=PRINCIPAL, connector="fixture",
+            observed_at=NOW, evidence_ref="fixture:protocol", page_budget=10,
+        )
+    assert obs["complete"] is True
+    assert {row["name"] for row in obs["items"]} == {tool.name for tool in server.TOOLS}
+    result = compile_([obs], classification="CONNECTOR_METADATA")
+    assert len(result["capabilities"]) == len(server.TOOLS)
+    assert all(row["authorization"]["state"] == "UNKNOWN" for row in result["capabilities"])
+    assert all(row["deployment_revision"] is None for row in result["capabilities"])
+
+
+def test_refresh_discovers_changes_without_reusing_old_claims():
+    before = compile_([snapshot("exposed", [item("old")])])
+    refreshed = compile_([snapshot("exposed", [item("new")], at=NOW + 1)],
+                         previous_catalog=before, now=NOW + 1)
+    rows = {r["name"]: r for r in refreshed["capabilities"]}
+    assert rows["old"]["observations"]["exposed"]["state"] == "NOT_LISTED"
+    assert rows["old"]["observations"]["exposed"]["descriptor"] is None
+    assert rows["new"]["observations"]["exposed"]["state"] == "OBSERVED"
+    partial = compile_([snapshot("exposed", [], complete=False, at=NOW + 1)],
+                       previous_catalog=before, now=NOW + 1)
+    assert partial["capabilities"][0]["observations"]["exposed"]["state"] == "UNKNOWN"
+    failed = compile_([], previous_catalog=before, now=NOW + 1)
+    assert failed["capabilities"][0]["observations"]["exposed"]["state"] == "UNKNOWN"
+    assert search_capabilities(failed, query="old", now=NOW + 1) == []
+    with pytest.raises(ValueError, match="REFRESH_SCOPE_INVALID"):
+        compile_([], previous_catalog={**before, "scope_ref": "other"})
+
+
+def test_search_uses_schema_not_just_name_and_flags_opaque_exposure():
+    result = compile_([
+        snapshot("source", [item("change", description="Edit a session")]),
+        snapshot("exposed", [item("change", GENERIC, description="Edit a session")]),
+    ])
+    hits = search_capabilities(result, query="move_to_date", now=NOW)
+    assert len(hits) == 1
+    assert hits[0]["matched_stages"] == ["source"]
+    assert hits[0]["route_candidate"] is False
+    assert "OPAQUE_SCHEMA" in hits[0]["blockers"]
+    assert search_capabilities(result, query="move_to_date", now=NOW + 11) == []
+
+
+def test_reviewed_intent_mapping_and_manager_routing():
+    import hashlib
+
+    catalog = compile_([snapshot("exposed", [item("move"), item("other", description="Another operation")])])
+    row = next(r for r in catalog["capabilities"] if r["name"] == "move")
+    descriptor = row["observations"]["exposed"]["descriptor"]
+    binding = {
+        "project": PROJECT, "principal": PRINCIPAL, "scope_ref": SCOPE,
+        "intent": "sposta la seduta", "capability_id": row["id"],
+        "descriptor_sha256": hashlib.sha256(_canonical(descriptor)).hexdigest(),
+        "evidence_ref": "fixture:reviewed-intent",
+    }
+    query = "Sposta la seduta"
+    hits = search_capabilities(catalog, query=query, now=NOW, intent_bindings=[binding])
+    assert len(hits) == 1 and hits[0]["route_candidate"]
+    assert hits[0]["intent_evidence_refs"] == ["fixture:reviewed-intent"]
+    assert hits[0]["authorization"] == "UNKNOWN"
+    assert search_capabilities(catalog, query=query, now=NOW,
+                               intent_bindings=[{**binding, "descriptor_sha256": "wrong"}]) == []
+    with pytest.raises(ValueError, match="INTENT_BINDING_INVALID"):
+        search_capabilities(catalog, query=query, now=NOW, intent_bindings=[{**binding, "scope_ref": "other"}])
+    request = prepare_catalog_manager_request(
+        data_dir=DATA, request_id="fixture-search", request_text=query, catalog=catalog,
+        candidate_ids=[hit["id"] for hit in hits],
+    )
+    candidate = request.payload["context"]["routing_catalog"][0]
+
+    class AdvisoryAdapter:
+        def complete(self, *, payload, output_schema):
+            return _canonical({
+                "schema": "IRONMAN_MANAGER_PROPOSAL_V1", "authority": "ADVISORY_ONLY",
+                "action": "route", "target_hint": candidate["id"], "evidence_refs": candidate["evidence_refs"],
+                "rationale": "Review the discovered capability.", "uncertainty": "Authorization unknown.",
+                "questions": [],
+            })
+
+    response = propose(request, AdvisoryAdapter())
+    assert response.status == "PROPOSAL_READY" and response.proposal["target_hint"] == row["id"]
+
+
+def test_refresh_does_not_forget_denial_or_reuse_stale_allow():
+    observations = [snapshot(stage, [item()]) for stage in ("source", "deployed", "exposed")]
+    initial = compile_(observations)
+    row = initial["capabilities"][0]
+    claim = {"project": PROJECT, "principal": PRINCIPAL, "scope_ref": SCOPE,
+             "capability_id": row["id"], "revision": "r1",
+             "schema_sha256": row["observations"]["exposed"]["descriptor"]["schema_sha256"],
+             "kind": "authorization", "state": "DENY", "observed_at": NOW,
+             "evidence_ref": "fixture:deny"}
+    denied = compile_(observations, assessments=[claim])
+    refreshed = compile_(observations, previous_catalog=denied)
+    assert refreshed["capabilities"][0]["authorization"]["observed_state"] == "DENY"
+    assert not search_capabilities(refreshed, query="move", now=NOW)[0]["route_candidate"]
+    allowed = compile_(observations, previous_catalog=denied, assessments=[{**claim, "state": "ALLOW"}])
+    assert search_capabilities(allowed, query="move", now=NOW)[0]["authorization"] == "ALLOW"
+    fresh_observations = [snapshot(stage, [item()], at=NOW + 5)
+                          for stage in ("source", "deployed", "exposed")]
+    candidate = compile_(fresh_observations, now=NOW + 5, assessments=[{**claim, "state": "ALLOW"}])
+    assert search_capabilities(candidate, query="move", now=NOW + 11)[0]["authorization"] == "UNKNOWN"
