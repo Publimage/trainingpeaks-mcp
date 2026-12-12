@@ -1875,8 +1875,17 @@ TOOLS = [
                                     "description": "Replacement native blocks. Requires recalculated duration."},
                 "prescription_edits": {"type": "array", "minItems": 1, "items": {"type": "object"},
                                        "description": "Edit block_id, prescription_id, set_id, parameter and value."},
-                "clear_planned_duration": {"type": "boolean", "description": "Explicit isolated edit: clear planned time of an owned classic measured-distance template; preserve its Builder and distance."},
-                "dry_run": {"type": "boolean", "description": "Preview a native Strength update or a planned-duration clear."},
+                "clear_planned_duration": {
+                    "type": "boolean",
+                    "description": (
+                        "Explicit isolated edit: clear planned time of an owned classic measured-distance "
+                        "template; preserve its Builder and distance."
+                    ),
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview a native Strength update or a planned-duration clear.",
+                },
             },
             "required": ["library_id", "item_id"],
         },
