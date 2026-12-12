@@ -61,3 +61,23 @@ Calendar and private plan writers use the same full-document save and independen
 For planned prescription edits the coaching request supplies recalculated duration. It reflects warm-up, working and approach sets, both sides of unilateral exercises, actual recoveries, essential transitions and complementary modules. The caller verifies any affected title, dependent notes or PDF and weekly totals, then checks weekly muscle-group and movement-pattern coverage. Metadata-only changes such as visibility and moves do not change the prescribed dose.
 
 New routes are candidates until deployed and verified live in LAB. The first operational checks are duration before and after transfer, hide/show by ID and by week, and replay with only a single copy. Plan and library edits require their own before/after evidence.
+
+## Evidence for the shared dynamic catalog
+
+Run `python scripts/ci/mcp_contract_audit.py` in the checked-out connector environment.
+The JSON report derives from the connector's registrations and dispatch, without a
+second tool inventory. It reports declaration/dispatch drift and marks handlers
+that pass the argument dictionary indirectly as partially observed. The existing
+metadata tests also bind the wording, published parameters and dispatch for the
+Strength calendar move from PR62.
+
+For a release check use `--observed observation.json` with the complete MCP
+`tools/list` result, including all pages, and `server_name` and `server_version`
+from the same connection's initialization. Include `complete: true`, an opaque
+`endpoint_id` and `observed_at`. Supply `source_revision` only when the runtime's
+loaded revision has independent release evidence. A package version or Git
+branch tip alone does not establish the deployed revision. Missing evidence
+produces an unknown result, while mismatched identity, descriptions, schema,
+annotations or tool membership are reported separately. Observations are private
+report inputs. They include no credentials, access grants, or claim of provider
+verification. The shared architecture catalog can ingest the report as evidence.

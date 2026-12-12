@@ -2141,7 +2141,10 @@ TOOLS = [
         description=(
             "Update an existing strength workout in place: replace or append blocks, "
             "retitle, change planned duration, set calendar visibility, or mark it complete. "
-            "Use IDs or a date range for a visibility batch. Preserves other data, including "
+            "Move a future calendar workout in place with move_to_date (YYYY-MM-DD). "
+            "Use plan_id with move_to_week and move_to_weekday for relative moves in a private Training Plan. "
+            "Use dry_run=true to preview a move. Use IDs or a date range for a visibility batch. "
+            "Preserves other data, including "
             "Garmin-derived TSS and the attached FIT file — so this is the correct "
             "way to fill in a device-synced workout that arrived with no structure. "
             "Never delete-and-recreate for that: exercise detail is rebuildable, "
