@@ -3,7 +3,8 @@ on:
   push:
     branches: [ops/ironman-prefect-staging-access]
     paths: [.github/workflows/prefect-staging-access.yml, deploy/prefect-staging-access-check.json]
-permissions: {}
+permissions:
+  contents: read
 concurrency: prefect-staging-access
 jobs:
   status:
@@ -11,6 +12,9 @@ jobs:
     environment: ironman-prefect-staging-access
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - name: Verify allowed status and denied command
         env:
           SSH_KEY: ${{ secrets.PREFECT_STAGING_SSH_KEY }}
@@ -34,6 +38,27 @@ jobs:
                -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
                -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=10
                ironman-stage-ops@104.248.20.80)
+          release_command=$(python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          request = json.loads(Path("deploy/prefect-staging-access-check.json").read_text())
+          if request.get("target") != "ironman-prefect-staging":
+              raise SystemExit("Invalid staging target")
+          operation = request.get("operation")
+          if operation != "status":
+              if operation not in ("deploy", "rollback"):
+                  raise SystemExit("Invalid staging operation")
+              values = [request.get("expected_sha256"), request.get("target_sha256")]
+              if not all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+                         for value in values):
+                  raise SystemExit("Invalid release digests")
+              print(" ".join([operation, *values]))
+          PY
+          )
+          if [[ -n "$release_command" ]]; then
+            "${cmd[@]}" "$release_command"
+          fi
           "${cmd[@]}" status
           "${cmd[@]}" receipt
           set +e
