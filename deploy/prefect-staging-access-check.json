@@ -1,8 +1,1 @@
-{
-  "operation": "prepare",
-  "target": "ironman-prefect-staging",
-  "check": "pr78-reject-unapproved-digest",
-  "pull_request": 77,
-  "head_sha": "331caca2158801286022884d78dc040b88b48117",
-  "target_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
-}
+{"operation":"status","target":"ironman-prefect-staging","check":"post-n8n-readback"}
