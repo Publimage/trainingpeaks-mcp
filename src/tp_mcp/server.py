@@ -845,13 +845,13 @@ TOOLS = [
         input_schema={
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Any nonempty native note title"},
-                "start_date": {"type": "string", "description": "Monday YYYY-MM-DD"},
+                "title": {"type": "string", "description": "Private lab plan title starting with [MCP TEST]"},
+                "start_date": {"type": "string", "description": "Optional legacy TrainingPeaks coordinate, Monday YYYY-MM-DD. Omit for relative plans."},
                 "week_count": {"type": "integer", "minimum": 1, "maximum": 24,
                                "description": "1-2 for ordinary private lab plans; 24 only for the locked [MCP TEST] IRONMAN Intermediate 24W - Archive Pilot, anchored 2027-01-04"},
                 "description": {"type": "string"},
             },
-            "required": ["title", "start_date"],
+            "required": ["title"],
         },
     ),
     Tool(
@@ -2876,7 +2876,7 @@ async def _h_get_atp(args): return await tp_get_atp(start_date=args["start_date"
 @_handler("tp_create_training_plan")
 async def _h_create_training_plan(args):
     return await tp_create_training_plan(
-        title=args["title"], start_date=args["start_date"],
+        title=args["title"], start_date=args.get("start_date"),
         week_count=args.get("week_count", 1),
         description=args.get("description"),
     )
