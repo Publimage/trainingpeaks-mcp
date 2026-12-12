@@ -1,7 +1,1 @@
-{
-  "operation": "rollback",
-  "target": "ironman-prefect-staging",
-  "check": "pr77-fixed-readiness-restore-20261212",
-  "expected_sha256": "660754e3b341b62e90b0358bf5112243d600a045ba1e1f81144fc00fa92c6ce2",
-  "target_sha256": "b5018aa88bb0b9f6116089b46a80ef07615afa8842bbed6391e60c02c2b583be"
-}
+{"operation":"status","target":"ironman-prefect-staging","check":"post-n8n-readback"}
