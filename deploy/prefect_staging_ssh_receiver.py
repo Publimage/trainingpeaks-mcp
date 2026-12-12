@@ -37,10 +37,12 @@ def main():
         ).returncode
 
     release = re.fullmatch(r"(deploy|rollback) ([0-9a-f]{64}) ([0-9a-f]{64})", command or "")
-    if len(sys.argv) == 1 and release:
+    prepare = re.fullmatch(r"(prepare) ([1-9][0-9]{0,9}) ([0-9a-f]{40}) ([0-9a-f]{64})", command or "")
+    action = release or prepare
+    if len(sys.argv) == 1 and action:
         return subprocess.run(
             ["/usr/bin/sudo", "-n", "/usr/local/libexec/ironman-prefect-staging-release.py",
-             *release.groups()],
+             *action.groups()],
             cwd="/",
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
             check=False,
