@@ -1,13 +1,15 @@
 """Host-owned capability discovery for the existing Manager routing contract.
 
-Pure, synthetic-only candidate: no network, tool invocation, permission grant,
+Metadata-only candidate: no direct network, tool execution, permission grant,
 scheduler, persistent catalog or new service. Observations are supplied by a
 trusted host; a digest identifies metadata, not proof of its authenticity.
 """
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -66,12 +68,115 @@ def collect_mcp_tools(pages: list[dict[str, Any]]) -> dict[str, Any]:
                 "kind": "tool", "name": name,
                 "description": tool.get("description"),
                 "inputSchema": tool.get("inputSchema"),
+                "metadata": {key: deepcopy(tool[key]) for key in (
+                    "title", "outputSchema", "annotations",
+                ) if key in tool},
             })
         cursor = result.get("nextCursor")
         if cursor is not None:
             _require(_text(cursor) and cursor not in seen, "CATALOG_CURSOR_INVALID")
             seen.add(cursor)
     return {"items": items, "complete": bool(pages) and cursor is None}
+
+
+async def discover_mcp_tools(
+    list_page: Callable[[str | None], Awaitable[dict[str, Any]]], *, page_budget: int,
+) -> dict[str, Any]:
+    """Use the host's authenticated tools/list method, not tools/call.
+
+    A budget-limited result is partial; errors propagate, never imply absence.
+    No direct transport or credential management here.
+    """
+    _require(type(page_budget) is int and page_budget > 0, "CATALOG_PAGE_BUDGET_INVALID")
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    collected = collect_mcp_tools(pages)
+    for _ in range(page_budget):
+        result = await list_page(cursor)
+        pages.append({"cursor": cursor, "result": result})
+        collected = collect_mcp_tools(pages)
+        if collected["complete"]:
+            break
+        cursor = result["nextCursor"]
+    return collected
+
+
+def _observation_epoch(value: Any) -> int:
+    _require(_text(value), "CATALOG_OBSERVED_AT_INVALID")
+    observed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    _require(observed.utcoffset() is not None, "CATALOG_OBSERVED_AT_INVALID")
+    return int(observed.timestamp())
+
+
+def snapshot_from_tp_audit(
+    report: dict[str, Any], *, project: str, principal: str, connector: str, evidence_ref: str,
+) -> dict[str, Any]:
+    """Consume TP contract report v1, not a second code auditor.
+
+    The comparison lacks full observed runtime descriptors. Preserve evidence
+    without reconstructing exposure or deployment from that summary.
+    """
+    _require(
+        type(report) is dict and type(report.get("schema_version")) is int
+        and report["schema_version"] == 1 and type(report.get("source")) is dict
+        and type(report.get("source_findings")) is list
+        and (report.get("runtime_comparison") is None or type(report["runtime_comparison"]) is dict),
+        "CATALOG_TP_REPORT_INVALID",
+    )
+    source = report["source"]
+    _require(type(source.get("tools")) is list, "CATALOG_TP_SOURCE_INVALID")
+    findings = report["source_findings"]
+    _require(
+        all(type(f) is dict and _text(f.get("tool")) and _text(f.get("kind")) for f in findings),
+        "CATALOG_TP_FINDINGS_INVALID",
+    )
+    inventory = collect_mcp_tools([{"cursor": None, "result": {"tools": source["tools"]}}])
+    by_tool: dict[str, list[dict[str, Any]]] = {}
+    for finding in findings:
+        by_tool.setdefault(finding["tool"], []).append(deepcopy(finding))
+    for row in inventory["items"]:
+        row["metadata"]["source_findings"] = by_tool.get(row["name"], [])
+    return {
+        "project": project, "principal": principal, "connector": connector, "stage": "source",
+        "revision": source.get("source_revision"), "observed_at": _observation_epoch(report.get("observed_at")),
+        "evidence_ref": evidence_ref, **inventory,
+        "audit": {
+            "server_name": source.get("server_name"), "server_version": source.get("server_version"),
+            "source_findings": deepcopy(findings), "runtime_comparison": deepcopy(report.get("runtime_comparison")),
+        },
+    }
+
+
+def snapshot_from_n8n_inventory(
+    workflows: dict[str, Any], agents: dict[str, Any], *, project: str, principal: str,
+    connector: str, observed_at: int, evidence_ref: str,
+) -> dict[str, Any]:
+    """Normalize accessible n8n lists using stable IDs; never invent schemas.
+
+    MCP visibility is not publication, runtime readiness or authority.
+    """
+    items = []
+    for kind, response in (("workflow", workflows), ("agent", agents)):
+        _require(
+            type(response) is dict and type(response.get("data")) is list
+            and not response.get("error") and response.get("ok", True) is True,
+            "CATALOG_N8N_INVENTORY_INVALID",
+        )
+        for row in response["data"]:
+            _require(type(row) is dict and _text(row.get("id")), "CATALOG_N8N_ITEM_INVALID")
+            if row.get("availableInMCP") is not True:
+                continue
+            items.append({
+                "kind": kind, "name": row["id"], "description": row.get("description"), "inputSchema": None,
+                "metadata": {key: deepcopy(row[key]) for key in (
+                    "name", "active", "availableInMCP", "updatedAt", "published",
+                ) if key in row},
+            })
+    return {
+        "project": project, "principal": principal, "connector": connector, "stage": "exposed",
+        "revision": None, "observed_at": observed_at, "evidence_ref": evidence_ref,
+        "complete": False, "items": items,
+    }
 
 
 def _fresh(observation: dict[str, Any], now: int, max_age: int) -> bool:
@@ -82,7 +187,9 @@ def _fresh(observation: dict[str, Any], now: int, max_age: int) -> bool:
 
 def _descriptor(item: Any) -> dict[str, Any]:
     _require(
-        type(item) is dict and set(item) == {"kind", "name", "description", "inputSchema"}
+        type(item) is dict and {"kind", "name", "description", "inputSchema"} <= set(item)
+        and set(item) <= {"kind", "name", "description", "inputSchema", "metadata"}
+        and type(item.get("metadata", {})) is dict
         and item["kind"] in ("tool", "workflow", "agent") and _text(item["name"])
         and (item["description"] is None or type(item["description"]) is str)
         and (item["inputSchema"] is None or type(item["inputSchema"]) is dict),
@@ -121,7 +228,7 @@ def compile_capability_catalog(
     A deployed revision, exposure, scope authorization and runtime verification
     are independent facts. Unknown/partial/stale evidence remains unknown.
     """
-    _require(classification == "SYNTHETIC", "SYNTHETIC_ONLY")
+    _require(classification in ("SYNTHETIC", "CONNECTOR_METADATA"), "SYNTHETIC_ONLY")
     _require(
         all(_text(v) for v in (project, principal, scope_ref))
         and type(now) is int and now >= 0
@@ -132,10 +239,11 @@ def compile_capability_catalog(
     identities: set[tuple[str, str, str]] = set()
     for snapshot in snapshots:
         _require(
-            type(snapshot) is dict and set(snapshot) == {
+            type(snapshot) is dict and set(snapshot) - {"audit"} == {
                 "project", "principal", "connector", "stage", "revision",
                 "observed_at", "evidence_ref", "complete", "items",
-            } and snapshot["project"] == project and snapshot["principal"] == principal
+            } and type(snapshot.get("audit", {})) is dict
+            and snapshot["project"] == project and snapshot["principal"] == principal
             and _text(snapshot["connector"]) and snapshot["stage"] in STAGES
             and (snapshot["revision"] is None or _text(snapshot["revision"]))
             and _text(snapshot["evidence_ref"]) and type(snapshot["complete"]) is bool
@@ -226,11 +334,18 @@ def compile_capability_catalog(
             flags.add("EXPOSED_NOT_IN_SOURCE")
         if live is not None and _schema_fields(live) is None:
             flags.add("OPAQUE_SCHEMA")
+        source_metadata = (source.get("descriptor") or {}).get("metadata", {})
+        findings = source_metadata.get("source_findings", []) if source.get("fresh") else []
+        _require(type(findings) is list and all(type(f) is dict and _text(f.get("kind")) for f in findings),
+                 "CATALOG_TP_FINDINGS_INVALID")
+        if any(f["kind"] != "handler_parameters_partially_observed" for f in findings):
+            flags.add("SOURCE_CONTRACT_FINDING")
         facts: dict[str, dict[str, Any]] = {}
         for claim_kind in ("authorization", "verification"):
             claim = claims.get((ident, claim_kind))
             bound = (
                 claim is not None and claim["fresh"] and live is not None
+                and deployed["state"] == "OBSERVED"
                 and deployed_revision is not None and deployed_revision == exposed_revision == claim["revision"]
                 and live["schema_sha256"] is not None
                 and live["schema_sha256"] == claim["schema_sha256"]
@@ -245,6 +360,7 @@ def compile_capability_catalog(
         capabilities[ident] = {
             "id": ident, "connector": connector, "kind": kind, "name": name,
             "observations": observations, "drift": sorted(flags),
+            "source_findings": deepcopy(findings),
             "deployment_revision": deployed_revision, "exposed_schema_fields": _schema_fields(live),
             **facts,
         }
@@ -317,6 +433,11 @@ def compile_capability_catalog(
         "scope_ref": scope_ref, "as_of": now, "max_age_seconds": max_age_seconds,
         "capabilities": list(capabilities.values()), "agents": [agents[k] for k in sorted(agents)],
         "discovered_agent_ids": [row["id"] for row in capabilities.values() if row["kind"] == "agent"],
+        "inventory_evidence": [{
+            "connector": connector, "stage": stage, "complete": s["complete"],
+            "revision": s["revision"], "fresh": s["fresh"], "observed_at": s["observed_at"],
+            "evidence_ref": s["evidence_ref"], "audit": deepcopy(s.get("audit")),
+        } for (connector, stage), s in sorted(inventories.items())],
     }
 
 
@@ -354,13 +475,16 @@ def prepare_catalog_manager_request(
             "name": row["name"], "connector": row["connector"], "kind": row["kind"],
             "exposure": exposed["state"], "schema_fields": row["exposed_schema_fields"],
             "description": (exposed.get("descriptor") or {}).get("description"),
+            "inputSchema": (exposed.get("descriptor") or {}).get("inputSchema"),
+            "source_findings": row["source_findings"],
             "drift": row["drift"], "authorization": row["authorization"]["state"],
             "verification": row["verification"]["state"],
         }).decode("utf-8")})
         if (
             exposed["state"] == "OBSERVED" and row["kind"] in ("tool", "workflow", "agent")
             and row["exposed_schema_fields"] is not None and not row["drift"]
-            and row["authorization"]["state"] != "DENY"
+            and row["authorization"]["observed_state"] != "DENY"
+            and (exposed.get("descriptor") or {}).get("metadata", {}).get("active") is not False
         ):
             kind = "specialist" if row["kind"] == "agent" else "procedure"
             routes.append({"id": ident, "kind": kind, "evidence_refs": [ref]})

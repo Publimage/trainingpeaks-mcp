@@ -7,7 +7,10 @@ from scripts.ironman_jobs.ironman_capability_catalog import (
     capability_id,
     collect_mcp_tools,
     compile_capability_catalog,
+    discover_mcp_tools,
     prepare_catalog_manager_request,
+    snapshot_from_n8n_inventory,
+    snapshot_from_tp_audit,
 )
 from scripts.ironman_jobs.ironman_model_inference import _object
 
@@ -199,3 +202,92 @@ def test_complete_source_and_deployed_inventory_mismatch():
     assert "SOURCE_NOT_DEPLOYED" in rows["expected"]["drift"]
     assert "EXPOSED_NOT_IN_SOURCE" in rows["different"]["drift"]
     assert route(result, [row["id"] for row in rows.values()]) == []
+
+
+@pytest.mark.asyncio
+async def test_discovery_reads_next_cursor_and_never_invents_absence():
+    calls = []
+
+    async def page(cursor):
+        calls.append(cursor)
+        if cursor is None:
+            return {"tools": [{"name": "first", "inputSchema": SCHEMA}], "nextCursor": "next"}
+        return {"tools": [{"name": "second", "inputSchema": SCHEMA}]}
+
+    assert not (await discover_mcp_tools(page, page_budget=1))["complete"]
+    assert calls == [None]
+    calls.clear()
+    result = await discover_mcp_tools(page, page_budget=2)
+    assert result["complete"] and calls == [None, "next"]
+
+    async def failed(_cursor):
+        raise TimeoutError("fixture")
+
+    with pytest.raises(TimeoutError):
+        await discover_mcp_tools(failed, page_budget=1)
+
+
+def test_tp_handoff_preserves_findings_without_inventing_runtime():
+    report = {
+        "schema_version": 1, "observed_at": "1970-01-01T00:01:40Z",
+        "source": {"server_name": "trainingpeaks-mcp", "server_version": "3.2.0",
+                   "source_revision": "r1", "tools": [{"name": "move", "inputSchema": SCHEMA}]},
+        "source_findings": [
+            {"tool": "move", "kind": "handler_parameters_partially_observed"},
+            {"tool": "unregistered", "kind": "missing_schema"},
+        ],
+        "runtime_comparison": {"changed_tools": {"move": ["description"]}},
+    }
+    source = snapshot_from_tp_audit(
+        report, project=PROJECT, principal=PRINCIPAL, connector="fixture", evidence_ref="fixture:report",
+    )
+    result = compile_([source], classification="CONNECTOR_METADATA")
+    row = result["capabilities"][0]
+    assert row["observations"]["source"]["state"] == "OBSERVED"
+    assert row["observations"]["exposed"]["state"] == "UNKNOWN"
+    assert row["deployment_revision"] is None
+    assert row["source_findings"] == report["source_findings"][:1]
+    assert result["inventory_evidence"][0]["audit"]["source_findings"] == report["source_findings"]
+    assert result["inventory_evidence"][0]["audit"]["runtime_comparison"] == report["runtime_comparison"]
+    with pytest.raises(ValueError, match="MANAGER_INPUT_INVALID"):
+        route(result, [row["id"]])
+
+
+def test_n8n_inventory_is_partial_with_stable_ids_and_no_guessed_schema():
+    workflows = {"data": [
+        {"id": "stable-1", "name": "Same label", "active": False, "availableInMCP": True},
+        {"id": "stable-2", "name": "Same label", "active": True, "availableInMCP": True},
+        {"id": "hidden", "availableInMCP": False},
+    ], "count": 3}
+    agents = {"ok": True, "data": [], "count": 0}
+    snap = snapshot_from_n8n_inventory(
+        workflows, agents, project=PROJECT, principal=PRINCIPAL, connector="n8n",
+        observed_at=NOW, evidence_ref="fixture:list",
+    )
+    result = compile_([snap], classification="CONNECTOR_METADATA")
+    assert result["inventory_evidence"][0]["complete"] is False
+    assert [row["name"] for row in result["capabilities"]] == ["stable-1", "stable-2"]
+    assert all(row["drift"] == ["OPAQUE_SCHEMA"] for row in result["capabilities"])
+    assert all(row["authorization"]["state"] == "UNKNOWN" for row in result["capabilities"])
+    assert result["discovered_agent_ids"] == []
+    assert result["capabilities"][0]["observations"]["exposed"]["descriptor"]["metadata"]["active"] is False
+    with pytest.raises(ValueError, match="N8N_INVENTORY_INVALID"):
+        snapshot_from_n8n_inventory(
+            {"data": [], "error": "unavailable"}, agents, project=PROJECT, principal=PRINCIPAL,
+            connector="n8n", observed_at=NOW, evidence_ref="fixture:failed",
+        )
+
+
+def test_denial_and_missing_deployment_cannot_be_misrepresented():
+    snapshots = [snapshot("source", [item()]), snapshot("deployed", []), snapshot("exposed", [item()])]
+    row = compile_(snapshots)["capabilities"][0]
+    claim = {"project": PROJECT, "principal": PRINCIPAL, "scope_ref": SCOPE,
+             "capability_id": row["id"], "revision": "r1",
+             "schema_sha256": row["observations"]["exposed"]["descriptor"]["schema_sha256"],
+             "kind": "authorization", "state": "ALLOW", "observed_at": NOW,
+             "evidence_ref": "fixture:policy"}
+    result = compile_(snapshots, assessments=[claim])
+    assert result["capabilities"][0]["authorization"]["state"] == "UNKNOWN"
+    deny = compile_([snapshot("exposed", [item()])],
+                    assessments=[{**claim, "state": "DENY", "observed_at": NOW - 11}])
+    assert route(deny, [row["id"]]) == []

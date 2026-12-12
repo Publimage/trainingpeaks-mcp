@@ -350,3 +350,15 @@ contradictory or denied tool is not selectable. No new execution path or store.
 The PR62 generic-schema/move_to_date regression is synthetic, not a provider call.
 Live collection, deployment attestation, identity and independent review remain
 open; existing synthetic-only inference restrictions are unchanged.
+
+### Read-only discovery and TrainingPeaks handoff
+
+The same catalog accepts the PR75 `scripts/ci/mcp_contract_audit.py` JSON v1
+report via `snapshot_from_tp_audit`. It preserves source findings and comparison
+provenance without pretending the comparison contains observed tool descriptors.
+Use `discover_mcp_tools` with the host's existing authenticated tools/list call;
+no tool execution, new transport or credential. Page budgets produce partial
+observations, failures are explicit. n8n lists are normalized using stable IDs,
+MCP visibility, publication metadata and unknown input schema; no workflow or
+agent is executed. CONNECTOR_METADATA permits deterministic catalog compilation
+only, not inference or dispatch. Real data and production gates are unchanged.
