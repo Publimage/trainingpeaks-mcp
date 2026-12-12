@@ -94,8 +94,25 @@ def activate(source, state, operation, expected, target, *, read=trusted_file, c
     print(operation + "_verified " + target)
 
 
+def stage_artifact(state, pr, head_sha, target_sha):
+    from prefect_staging_artifact_intake import download_approved_source
+
+    approved = state / "approved"
+    mode = approved.lstat()
+    if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != 0 or mode.st_mode & 0o077:
+        raise ValueError("Unsafe approved source directory")
+    source, run_id = download_approved_source(int(pr), head_sha, target_sha)
+    path = approved / (target_sha + ".py")
+    if os.path.lexists(path):
+        if trusted_file(path) != source:
+            raise ValueError("Previously approved bytes differ")
+    else:
+        replace(path, source, 0o600)
+    print(f"artifact_verified {target_sha} pr={pr} ci_run={run_id}")
+
+
 def main(args):
-    if os.geteuid() != 0 or socket.gethostname() != "ironman-prefect-staging" or len(args) != 3:
+    if os.geteuid() != 0 or socket.gethostname() != "ironman-prefect-staging" or len(args) not in (3, 4):
         return 64
     try:
         for directory in set(SOURCE.parents) | set(STATE.parents) | {STATE}:
@@ -107,8 +124,13 @@ def main(args):
             raise ValueError("Unsafe release state directory")
         with (STATE / "release.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            activate(SOURCE, STATE, *args)
-    except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
+            if len(args) == 4 and args[0] == "prepare":
+                stage_artifact(STATE, *args[1:])
+            elif len(args) == 3:
+                activate(SOURCE, STATE, *args)
+            else:
+                raise ValueError("Invalid release request")
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.SubprocessError) as error:
         print(f"Release stopped: {type(error).__name__}", file=sys.stderr)
         return 1
     return 0
