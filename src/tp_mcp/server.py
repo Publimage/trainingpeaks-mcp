@@ -847,7 +847,8 @@ TOOLS = [
             "properties": {
                 "title": {"type": "string", "description": "Private lab plan title starting with [MCP TEST]"},
                 "week_count": {"type": "integer", "minimum": 1, "maximum": 24,
-                               "description": "1-2 for ordinary private lab plans; 24 only for the locked [MCP TEST] IRONMAN Intermediate 24W - Archive Pilot"},
+                               "description": ("1-2 for ordinary private lab plans; 24 only for the locked "
+                                               "[MCP TEST] IRONMAN Intermediate 24W - Archive Pilot")},
                 "description": {"type": "string"},
             },
             "required": ["title"],
