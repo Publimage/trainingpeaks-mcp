@@ -52,14 +52,13 @@ def restart():
             ["/usr/bin/systemctl", command, UNIT], check=True, timeout=30,
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         )
-    for attempt in range(10):
-        try:
-            with socket.create_connection(("172.18.0.1", 8747), timeout=1):
-                return
-        except OSError:
-            if attempt == 9:
-                raise
-            time.sleep(0.5)
+    listener = socket.inet_aton("172.18.0.1")[::-1].hex().upper() + ":222B"
+    for _ in range(40):
+        sockets = (line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:])
+        if any(fields[1] == listener and fields[3] == "0A" for fields in sockets):
+            return
+        time.sleep(0.5)
+    raise TimeoutError("Staging listener did not bind")
 
 
 def activate(source, state, operation, expected, target, *, read=trusted_file, check=restart):
