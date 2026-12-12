@@ -1,9 +1,14 @@
+import asyncio
 from copy import deepcopy
 
 import pytest
 
 from scripts.ironman_jobs.ironman_workout_source_selector import (
+    McpWorkoutReaders,
+    ProductionAssessment,
+    WorkoutIntent,
     discover_workout_sources,
+    prepare_production_sources,
     resolve_selected_workout,
 )
 
@@ -115,3 +120,165 @@ def test_native_strength_and_individual_scope():
     assert [source.item_id for source in found] == ["31", "32"]
     assert found[0].roles == {"core"}
     assert found[1].preference == "individual"
+
+
+class ReadSession:
+    def __init__(self, book=None, native=None):
+        self.book = book
+        self.native = native or {}
+        self.calls = []
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        if name == "get_spreadsheet_metadata":
+            return {"result": {
+                "spreadsheetId": "archive",
+                "sheets": [{"properties": {
+                    "title": tab,
+                    "gridProperties": {
+                        "rowCount": len(rows) + 1, "columnCount": len(rows[0]),
+                    },
+                }} for tab, rows in self.book.items()],
+            }}
+        if name == "get_spreadsheet_range":
+            tab = arguments["sheet_name"]
+            value = arguments["range"]
+            import re
+            start, end = [int(x) for x in re.findall(r"\d+", value)]
+            return {"result": {
+                "range": f"{tab}!{value}", "values": self.book[tab][start - 1:end],
+            }}
+        if name == "tp_get_library_item":
+            return {"item": self.native[arguments["item_id"]]}
+        raise AssertionError("Unexpected tool")
+
+
+def readers(book, native):
+    drive, tp = ReadSession(book=book), ReadSession(native=native)
+    port = McpWorkoutReaders(
+        drive=drive, trainingpeaks=tp, spreadsheet_id="archive",
+        metadata_tool="get_spreadsheet_metadata", range_tool="get_spreadsheet_range",
+        item_tool="tp_get_library_item", cells_per_read=12,
+    )
+    return port, drive, tp
+
+
+def classic_item(item_id, *, sport=3, hours=0.75, distance=None, length="duration"):
+    return {
+        "exerciseLibraryId": "11", "exerciseLibraryItemId": item_id,
+        "workoutTypeId": sport, "itemName": "Aerobico | Example",
+        "description": "Approved fixture description",
+        "totalTimePlanned": hours, "distancePlanned": distance,
+        "structure": {
+            "structure": [{"steps": [{"targets": [{"minValue": 2, "maxValue": 3}]}]}],
+            "primaryLengthMetric": length, "primaryIntensityMetric": "rpe",
+        },
+    }
+
+
+def intent(key, *, duration=2700, distance=None, sport="run", metric="rpe"):
+    return WorkoutIntent(
+        key, sport, "easy", "Continuity", duration, distance, metric, {"level": "test"},
+    )
+
+
+def approve(*_):
+    return ProductionAssessment(True, "reuse", "Synthetic reviewed source")
+
+
+def test_production_uses_live_shape_and_dynamic_rows():
+    book = archive()
+    port, drive, tp = readers(book, {"21": classic_item("21")})
+
+    def choose(req, sources):
+        return next((s.library_id, s.item_id) for s in sources if s.item_id == "21")
+
+    result = asyncio.run(prepare_production_sources(
+        port, [intent("A"), intent("B")], choose=choose, review=approve,
+    ))
+    assert len(result) == 2
+    assert result[0].classic_plan_item(week=2, day=0) == {
+        "library_id": "11", "item_id": "21", "week": 2, "day": 0,
+        "expected_title": "Aerobico | Example",
+    }
+    assert len(tp.calls) == 1
+    assert sum(n == "get_spreadsheet_metadata" for n, _ in drive.calls) == 1
+    book["TP_LIBRARY_ITEM_INDEX"].append(["11", "9000", "Corsa", "New", "C"])
+    book["CANONICAL_WORKOUTS"].append(
+        ["C", "run", "easy", "1.0", "PUBLISHED", "PASS"]
+    )
+    tp.native["9000"] = classic_item("9000")
+
+    def choose_new(req, sources):
+        assert "23" not in [s.item_id for s in sources]
+        return next((s.library_id, s.item_id) for s in sources if s.item_id == "9000")
+
+    result = asyncio.run(prepare_production_sources(
+        port, [intent("C")], choose=choose_new, review=approve,
+    ))
+    assert result[0].source.item_id == "9000"
+    assert result[0].classic_plan_item(week=1, day=1)["item_id"] == "9000"
+
+
+def test_production_rejects_unreviewed_and_preserves_derive():
+    port, _, tp = readers(archive(), {"21": classic_item("21")})
+
+    def choose(req, sources):
+        return "11", "21"
+
+    rejected = asyncio.run(prepare_production_sources(
+        port, [intent("A")], choose=choose,
+        review=lambda *_: ProductionAssessment(False, "review", "Draft"),
+    ))[0]
+    assert rejected.native is None
+    with pytest.raises(ValueError, match="DIRECT_REUSE_REQUIRED"):
+        rejected.classic_plan_item(week=1, day=0)
+    with pytest.raises(ValueError, match="DOSE_MISMATCH"):
+        asyncio.run(prepare_production_sources(
+            port, [intent("B", duration=3000)], choose=choose, review=approve,
+        ))
+    derived = asyncio.run(prepare_production_sources(
+        port, [intent("C", duration=3000)], choose=choose,
+        review=lambda *_: ProductionAssessment(True, "derive", "Extend aerobic block"),
+    ))[0]
+    assert derived.assessment.disposition == "derive"
+    with pytest.raises(ValueError, match="DIRECT_REUSE_REQUIRED"):
+        derived.classic_plan_item(week=1, day=0)
+    count = len(tp.calls)
+    with pytest.raises(ValueError, match="NOT_ELIGIBLE"):
+        asyncio.run(prepare_production_sources(
+            port, [intent("D")], choose=lambda *_: ("11", "23"), review=approve,
+        ))
+    assert len(tp.calls) == count
+
+
+def test_distance_test_with_null_duration_and_native_strength():
+    book = archive()
+    book["TP_LIBRARY_ITEM_INDEX"] += [
+        ["11", "30", "Corsa", "Test", "", ""],
+        ["12", "31", "Forza nativa", "Core", "", ""],
+    ]
+    native = {
+        "30": classic_item("30", hours=None, distance=10000, length="distance"),
+        "31": {
+            "id": "31", "libraryId": 12, "title": "CORE | Base",
+            "workout": {
+                "workoutType": "StructuredStrength", "blocks": [{"title": "Core"}],
+                "prescribedDurationInSeconds": 1200, "instructions": "Core",
+            },
+        },
+    }
+    port, _, _ = readers(book, native)
+    result = asyncio.run(prepare_production_sources(
+        port, [intent("A", duration=None, distance=10000),
+               intent("B", duration=1200, sport="strength", metric=None)],
+        choose=lambda req, sources: (
+            ("11", "30") if req.sport == "run" else ("12", "31")
+        ),
+        review=approve,
+    ))
+    assert result[0].native["duration_sec"] is None
+    assert result[0].native["distance_m"] == 10000
+    assert result[1].native["duration_sec"] == 1200
+    with pytest.raises(ValueError, match="DIRECT_REUSE_REQUIRED"):
+        result[1].classic_plan_item(week=1, day=0)

@@ -8,6 +8,8 @@ copy/adaptation and publishing gates remain responsible for execution.
 """
 from __future__ import annotations
 
+import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -206,3 +208,307 @@ def resolve_selected_workout(
     if validate(source, native) is not True:
         raise ValueError("WORKOUT_SOURCE_REVIEW_REQUIRED")
     return source
+
+
+# Host bindings to the existing read tools. These accept already connected
+# SDK sessions, never credentials, endpoints or a tool name from a workout.
+_ARCHIVE_TABS = (
+    "TP_LIBRARY_ITEM_INDEX", "CANONICAL_WORKOUTS",
+    "STRENGTH_BUILDER_LIBRARY", "PROVIDER_EXPORTS",
+)
+
+
+def _read_payload(result: Any) -> dict[str, Any]:
+    """Normalize existing MCP structured or JSON-text read responses."""
+    if getattr(result, "isError", False):
+        raise ValueError("WORKOUT_READ_FAILED")
+    if hasattr(result, "structuredContent"):
+        payload = result.structuredContent
+        if payload is None:
+            content = result.content
+            if len(content) != 1 or getattr(content[0], "type", None) != "text":
+                raise ValueError("WORKOUT_READ_RESPONSE_INVALID")
+            payload = json.loads(content[0].text)
+    else:
+        payload = result
+    if isinstance(payload, Mapping) and "result" in payload:
+        payload = payload["result"]
+    if isinstance(payload, Mapping) and set(payload) == {"text"}:
+        payload = json.loads(payload["text"])
+    if not isinstance(payload, dict) or payload.get("isError") or payload.get("error"):
+        raise ValueError("WORKOUT_READ_FAILED")
+    return payload
+
+
+def _column_name(number: int) -> str:
+    value = ""
+    while number:
+        number, rem = divmod(number - 1, 26)
+        value = chr(65 + rem) + value
+    return value
+
+
+class McpWorkoutReaders:
+    """Read through host-owned Google Sheets and TP MCP sessions.
+
+    Names are resolved by the trusted host's existing capability inventory.
+    The suffix check prevents accidentally binding a write tool. The archive
+    ID is installation configuration, not a workout ID allowlist.
+    """
+
+    def __init__(
+        self, *, drive: Any, trainingpeaks: Any, spreadsheet_id: str,
+        metadata_tool: str, range_tool: str, item_tool: str,
+        cells_per_read: int = 20000,
+    ):
+        names = (
+            (metadata_tool, "get_spreadsheet_metadata"),
+            (range_tool, "get_spreadsheet_range"),
+            (item_tool, "tp_get_library_item"),
+        )
+        if any(name.rsplit("__", 1)[-1] != suffix for name, suffix in names):
+            raise ValueError("WORKOUT_READ_TOOL_MISMATCH")
+        if not spreadsheet_id or type(cells_per_read) is not int or cells_per_read < 1:
+            raise ValueError("WORKOUT_READ_CONFIGURATION_INVALID")
+        self._drive = drive
+        self._tp = trainingpeaks
+        self._id = spreadsheet_id
+        self._metadata_tool = metadata_tool
+        self._range_tool = range_tool
+        self._item_tool = item_tool
+        self._cells = cells_per_read
+
+    async def read_archive(self) -> Workbook:
+        meta = _read_payload(await self._drive.call_tool(
+            self._metadata_tool, {"spreadsheet_id": self._id},
+        ))
+        if _text(meta.get("spreadsheetId")) != self._id:
+            raise ValueError("WORKOUT_ARCHIVE_IDENTITY_MISMATCH")
+        sheets = {s["properties"]["title"]: s["properties"] for s in meta["sheets"]}
+        workbook: dict[str, list[list[Any]]] = {}
+        revision = meta.get("modified_time")
+        for name in _ARCHIVE_TABS:
+            grid = sheets[name]["gridProperties"]
+            rows, cols = grid["rowCount"], grid["columnCount"]
+            if min(rows, cols) < 1:
+                raise ValueError("WORKOUT_ARCHIVE_GRID_INVALID")
+            # A page is a transport budget, never a total item limit. The
+            # current grid bounds are read again on the next plan request.
+            per_page = max(1, self._cells // cols)
+            last_col = _column_name(cols)
+            result: list[list[Any]] = []
+            for start in range(1, rows + 1, per_page):
+                end = min(rows, start + per_page - 1)
+                requested = f"A{start}:{last_col}{end}"
+                page = _read_payload(await self._drive.call_tool(
+                    self._range_tool, {
+                        "spreadsheet_id": self._id, "sheet_name": name,
+                        "range": requested,
+                    },
+                ))
+                if page.get("range") not in (
+                    f"{name}!{requested}", f"'{name}'!{requested}",
+                ):
+                    raise ValueError("WORKOUT_ARCHIVE_RANGE_MISMATCH")
+                observed = page.get("modified_time")
+                if revision is not None and observed is not None and revision != observed:
+                    raise ValueError("WORKOUT_ARCHIVE_CHANGED_DURING_READ")
+                if revision is None:
+                    revision = observed
+                values = page.get("values") or []
+                if not isinstance(values, list) or len(values) > end - start + 1:
+                    raise ValueError("WORKOUT_ARCHIVE_PAGE_INVALID")
+                if any(not isinstance(row, list) or len(row) > cols for row in values):
+                    raise ValueError("WORKOUT_ARCHIVE_PAGE_INVALID")
+                if start == 1 and (not values or not values[0]):
+                    raise ValueError("WORKOUT_ARCHIVE_HEADER_MISSING")
+                result.extend(values)
+            workbook[name] = result
+        return workbook
+
+    async def read_native(self, source: WorkoutSource) -> dict[str, Any]:
+        response = _read_payload(await self._tp.call_tool(self._item_tool, {
+            "library_id": source.library_id, "item_id": source.item_id,
+        }))
+        return normalize_native_workout(source, response)
+
+
+def _positive_number(value: Any) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError("WORKOUT_NATIVE_DOSE_INVALID")
+    return float(value)
+
+
+def normalize_native_workout(
+    source: WorkoutSource, response: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read both actual TP response shapes without rebuilding the Builder."""
+    item = response.get("item")
+    if not isinstance(item, dict):
+        raise ValueError("WORKOUT_NATIVE_ITEM_MISSING")
+    if source.sport == "strength":
+        library_id, item_id = item.get("libraryId"), item.get("id")
+        workout = item.get("workout")
+        if (not isinstance(workout, dict)
+                or workout.get("workoutType") != "StructuredStrength"
+                or not workout.get("blocks")):
+            raise ValueError("WORKOUT_NATIVE_STRENGTH_INVALID")
+        title = item.get("title")
+        duration = _positive_number(workout.get("prescribedDurationInSeconds"))
+        distance, metric = None, None
+        if duration is None or not _text(workout.get("instructions")):
+            raise ValueError("WORKOUT_NATIVE_STRENGTH_INCOMPLETE")
+    else:
+        library_id = item.get("exerciseLibraryId")
+        item_id = item.get("exerciseLibraryItemId")
+        if item.get("workoutTypeId") != {"swim": 1, "bike": 2, "run": 3}[source.sport]:
+            raise ValueError("WORKOUT_NATIVE_SPORT_MISMATCH")
+        title = item.get("itemName")
+        structure = item.get("structure")
+        if not isinstance(structure, dict) or not structure.get("structure"):
+            raise ValueError("WORKOUT_NATIVE_STRUCTURE_MISSING")
+        if not _text(item.get("description")):
+            raise ValueError("WORKOUT_NATIVE_DESCRIPTION_MISSING")
+        hours = _positive_number(item.get("totalTimePlanned"))
+        duration = None if hours is None else hours * 3600
+        distance = _positive_number(item.get("distancePlanned"))
+        metric = structure.get("primaryIntensityMetric")
+        if not _text(metric):
+            raise ValueError("WORKOUT_NATIVE_METRIC_MISSING")
+        if duration is None and (
+            source.sport == "swim"
+            or structure.get("primaryLengthMetric") != "distance"
+            or distance is None
+        ):
+            raise ValueError("WORKOUT_NATIVE_DOSE_MISSING")
+        if source.sport == "swim" and distance is None:
+            raise ValueError("WORKOUT_NATIVE_SWIM_DISTANCE_MISSING")
+    if (_text(library_id), _text(item_id)) != (source.library_id, source.item_id):
+        raise ValueError("WORKOUT_SOURCE_IDENTITY_MISMATCH")
+    if not _text(title):
+        raise ValueError("WORKOUT_NATIVE_TITLE_MISSING")
+    return {
+        "library_id": source.library_id, "item_id": source.item_id,
+        "title": title, "duration_sec": duration, "distance_m": distance,
+        "metric": metric, "provider_item": item,
+    }
+
+
+@dataclass(frozen=True)
+class WorkoutIntent:
+    """Produced by the existing methodology, not inferred from a title."""
+    key: str
+    sport: str
+    role: str
+    objective: str
+    duration_sec: float | None
+    distance_m: float | None
+    metric: str | None
+    context: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ProductionAssessment:
+    # The host's current approval + methodology gate must supply this
+    # assessment; no model-generated claim is approval or write authority.
+    approved: bool
+    disposition: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class ProductionSelection:
+    intent: WorkoutIntent
+    source: WorkoutSource | None
+    native: Mapping[str, Any] | None
+    assessment: ProductionAssessment
+
+    def classic_plan_item(self, *, week: int, day: int) -> dict[str, Any]:
+        """Prepare the existing TP classic batch input, not a provider write."""
+        if (not self.assessment.approved or self.assessment.disposition != "reuse"
+                or self.source is None or self.native is None
+                or self.source.sport == "strength"):
+            raise ValueError("WORKOUT_CLASSIC_DIRECT_REUSE_REQUIRED")
+        if type(week) is not int or week < 1 or type(day) is not int or not 0 <= day <= 6:
+            raise ValueError("WORKOUT_PLAN_PLACEMENT_INVALID")
+        return {
+            "library_id": self.source.library_id, "item_id": self.source.item_id,
+            "week": week, "day": day, "expected_title": self.native["title"],
+        }
+
+
+async def prepare_production_sources(
+    readers: McpWorkoutReaders, intents: Sequence[WorkoutIntent], *,
+    choose: Callable[[WorkoutIntent, tuple[WorkoutSource, ...]], tuple[str, str] | None],
+    review: Callable[[WorkoutIntent, WorkoutSource, Mapping[str, Any]], ProductionAssessment],
+) -> tuple[ProductionSelection, ...]:
+    """Planning entrypoint: one fresh archive per request, one read per source.
+
+    The existing coaching layer supplies function/dose/context and chooses
+    the candidate, then validates the current full prescription, approvals,
+    compatibility and any requested derivation. It may choose a variant
+    before a reference. This port creates no training plan or calendar data.
+    A derived result is an input to the existing copy/adaptation path, never
+    a direct-reuse batch entry. Normal publishing authorization still applies.
+    """
+    if not intents or len({i.key for i in intents}) != len(intents):
+        raise ValueError("WORKOUT_INTENTS_INVALID")
+    book = await readers.read_archive()
+    cached: dict[tuple[str, str], dict[str, Any]] = {}
+    results = []
+    for intent in intents:
+        if not intent.objective.strip() or not intent.key.strip():
+            raise ValueError("WORKOUT_INTENT_REQUIRED")
+        _positive_number(intent.duration_sec)
+        _positive_number(intent.distance_m)
+        sources = discover_workout_sources(
+            lambda: book, sport=intent.sport, role=intent.role,
+        )
+        candidates = tuple(
+            s for s in sources if s.preference not in {"held", "individual"}
+        )
+        selected = choose(intent, candidates)
+        if selected is None:
+            results.append(ProductionSelection(
+                intent, None, None,
+                ProductionAssessment(False, "review", "No source selected"),
+            ))
+            continue
+        matches = [s for s in candidates if (s.library_id, s.item_id) == selected]
+        if len(matches) != 1:
+            raise ValueError("WORKOUT_SOURCE_NOT_ELIGIBLE")
+        source = matches[0]
+        if selected not in cached:
+            cached[selected] = await readers.read_native(source)
+        native = cached[selected]
+        assessment = review(intent, source, native)
+        if (not isinstance(assessment, ProductionAssessment)
+                or type(assessment.approved) is not bool
+                or assessment.disposition not in {"reuse", "derive", "review"}
+                or not assessment.reason.strip()):
+            raise ValueError("WORKOUT_ASSESSMENT_INVALID")
+        if not assessment.approved or assessment.disposition == "review":
+            results.append(ProductionSelection(
+                intent, source, None,
+                ProductionAssessment(False, "review", assessment.reason),
+            ))
+            continue
+        resolve_selected_workout(
+            candidates, library_id=source.library_id, item_id=source.item_id,
+            read_native=lambda *_: native, validate=lambda *_: assessment.approved,
+        )
+        if assessment.disposition == "reuse":
+            for wanted, actual in (
+                (intent.duration_sec, native["duration_sec"]),
+                (intent.distance_m, native["distance_m"]),
+            ):
+                if wanted is not None and (
+                    actual is None or not math.isclose(wanted, actual, rel_tol=0, abs_tol=1e-6)
+                ):
+                    raise ValueError("WORKOUT_DIRECT_REUSE_DOSE_MISMATCH")
+            if intent.metric is not None and intent.metric != native["metric"]:
+                raise ValueError("WORKOUT_DIRECT_REUSE_METRIC_MISMATCH")
+        results.append(ProductionSelection(intent, source, native, assessment))
+    return tuple(results)
