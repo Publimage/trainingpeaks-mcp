@@ -781,3 +781,59 @@ class TestTpPairWorkout:
 
         assert result["isError"] is True
         assert result["error_code"] == "API_ERROR"
+
+
+@pytest.mark.parametrize("target_date", [None, ""])
+async def test_copy_native_strength_to_library_never_passes_a_date(target_date):
+    from tp_mcp.tools.workouts import tp_copy_workout
+
+    with (
+        patch("tp_mcp.tools.workouts.TPClient"),
+        patch("tp_mcp.tools.organization.copy_native_strength_to_library", new_callable=AsyncMock) as copy,
+    ):
+        copy.return_value = {"dry_run": True}
+        result = await tp_copy_workout("41795187", target_date=target_date, library_id=3965169,
+                                       source_plan_id=684543, dry_run=True)
+    assert result == {"dry_run": True}
+    assert copy.await_args.args[1:] == (41795187, 3965169, None, True, 684543)
+
+
+@pytest.mark.parametrize(
+    ("provider_fields", "expected"),
+    [
+        ({"isHidden": True}, True),
+        ({"isHidden": False}, False),
+        ({}, None),
+        ({"isHidden": None}, None),
+        ({"isHidden": "false"}, None),
+        ({"isHidden": 0}, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_classic_visibility_list_and_detail(mock_api_responses, provider_fields, expected):
+    """Do not infer visibility when the provider has no explicit boolean."""
+    summary = dict(mock_api_responses["workouts"][0])
+    detail = dict(mock_api_responses["workout_detail"])
+    summary.pop("isHidden", None)
+    detail.pop("isHidden", None)
+    summary.update(provider_fields)
+    detail.update(provider_fields)
+
+    with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+        mock_instance = AsyncMock()
+        mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+        mock_instance.get = AsyncMock(
+            side_effect=[
+                APIResponse(success=True, data=[summary]),
+                APIResponse(success=True, data=detail),
+                APIResponse(success=True, data={}),
+            ]
+        )
+        mock_client.return_value.__aenter__.return_value = mock_instance
+        listed = await tp_get_workouts("2025-01-08", "2025-01-09")
+        single = await tp_get_workout("1001")
+
+    assert listed["count"] == 1
+    assert listed["workouts"][0]["is_hidden"] is expected
+    assert single["is_hidden"] is expected
+    assert mock_instance.get.call_count == 3

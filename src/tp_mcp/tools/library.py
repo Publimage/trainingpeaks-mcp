@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import suppress
 from typing import Any
 
 from pydantic import ValidationError
@@ -9,6 +10,19 @@ from pydantic import ValidationError
 from tp_mcp.client import TPClient
 from tp_mcp.client.context import athlete_override
 from tp_mcp.tools._validation import WorkoutIdInput, format_validation_error
+from tp_mcp.tools.exercise_media_gate import (
+    ExerciseMediaGateError,
+    assert_exercise_description_preserved,
+    assert_exercise_media_ready,
+    normalize_media_sport,
+)
+from tp_mcp.tools.organization import (
+    create_native_strength_library_item,
+    get_native_strength_library_item,
+    get_native_strength_library_items,
+    rename_native_strength_library_item,
+    schedule_native_strength_template,
+)
 
 logger = logging.getLogger("tp-mcp")
 
@@ -89,6 +103,179 @@ def _ensure_structure_preview(structure: Any) -> Any:
     return out
 
 
+
+def build_native_repeat_structure(
+    groups: list[dict[str, Any]],
+    *,
+    length_metric: str,
+    intensity_metric: str,
+) -> dict[str, Any]:
+    """Compile any normalized workout into native TP steps and repeat groups.
+
+    Each group has count (positive integer) and ordered native steps. A
+    recovery in a repeated block is repeated after *every* work interval,
+    including the final interval. Source prescriptions decide whether a
+    recovery step exists; the compiler never silently drops one.
+    """
+    if length_metric not in ("distance", "duration"):
+        raise ValueError("BUILDER_UNSUPPORTED_LENGTH_METRIC")
+    if not groups:
+        raise ValueError("BUILDER_EMPTY_GROUPS")
+    axis_unit = "meter" if length_metric == "distance" else "second"
+    blocks: list[dict[str, Any]] = []
+    axis: int | float = 0
+    for group in groups:
+        count = group.get("count")
+        steps = group.get("steps")
+        if type(count) is not int or count < 1 or not isinstance(steps, list) or not steps:
+            raise ValueError("BUILDER_INVALID_GROUP")
+        distance_or_time: int | float = 0
+        for step in steps:
+            length = step.get("length") if isinstance(step, dict) else None
+            if not isinstance(length, dict):
+                raise ValueError("BUILDER_INVALID_STEP")
+            value = length.get("value")
+            unit = length.get("unit")
+            if not isinstance(value, (int, float)) or value <= 0 or unit not in ("meter", "second"):
+                raise ValueError("BUILDER_INVALID_LENGTH")
+            if not step.get("targets") or not isinstance(step.get("name"), str) or not step["name"]:
+                raise ValueError("BUILDER_MISSING_TARGET_OR_NAME")
+            if step.get("intensityClass") == "rest" and unit == "second" and step["name"] == "Recover":
+                raise ValueError("BUILDER_RECOVERY_NOT_LOCALIZED")
+            if unit == axis_unit:
+                distance_or_time += value
+            elif length_metric == "duration":
+                raise ValueError("BUILDER_UNEXPECTED_DISTANCE_IN_TIMED_WORKOUT")
+        if distance_or_time <= 0:
+            raise ValueError("BUILDER_GROUP_WITHOUT_AXIS_LENGTH")
+        next_axis = axis + count * distance_or_time
+        blocks.append({
+            "type": "repetition" if count > 1 else "step",
+            "length": {"value": count, "unit": "repetition"},
+            "steps": [dict(step) for step in steps],
+            "begin": axis,
+            "end": next_axis,
+        })
+        axis = next_axis
+    structure: dict[str, Any] = {
+        "structure": blocks,
+        "primaryLengthMetric": length_metric,
+        "primaryIntensityMetric": intensity_metric,
+        "primaryIntensityTargetOrRange": "range",
+    }
+    if length_metric == "distance":
+        spans = []
+        for block in blocks:
+            for _ in range(block["length"]["value"]):
+                for step in block["steps"]:
+                    if step["length"]["unit"] == "meter":
+                        spans.append((step["length"]["value"], _step_intensity(step)))
+        highest = max((value for _, value in spans if isinstance(value, (int, float)) and value > 0), default=0)
+        position: int | float = 0
+        poly = []
+        if highest <= 0 or sum(length for length, _ in spans) != axis:
+            raise ValueError("BUILDER_INVALID_DISTANCE_PREVIEW")
+        for length, value in spans:
+            left = round(position / axis, 4)
+            position += length
+            right = round(position / axis, 4)
+            y = round(value / highest, 4) if isinstance(value, (int, float)) and value > 0 else 0
+            poly.extend([[left, 0], [left, y], [right, y], [right, 0]])
+        structure["visualizationDistanceUnit"] = "meter"
+        structure["polyline"] = poly
+    return _ensure_structure_preview(structure)
+
+
+def audit_native_repeat_structure(
+    groups: list[dict[str, Any]],
+    result: dict[str, Any],
+    *,
+    length_metric: str,
+    intensity_metric: str,
+) -> dict[str, Any]:
+    """Fail closed if a compiled workout loses final rests or splits a repeat."""
+    expected = build_native_repeat_structure(
+        groups, length_metric=length_metric, intensity_metric=intensity_metric,
+    )
+    if not isinstance(result, dict):
+        raise ValueError("BUILDER_INVALID_RESULT")
+    for key in ("structure", "primaryLengthMetric", "primaryIntensityMetric",
+                "primaryIntensityTargetOrRange", "polyline"):
+        if result.get(key) != expected.get(key):
+            raise ValueError("BUILDER_DRIFT_" + key.upper())
+    return {
+        "groups": len(groups),
+        "axis_length": expected["structure"][-1]["end"],
+        "native_rest_events": sum(
+            group["count"] * sum(step.get("intensityClass") == "rest"
+                                 for step in group["steps"])
+            for group in groups
+        ),
+    }
+
+
+
+def _normalize_native_swim_groups(
+    swim_groups: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert swim prescription data to the single generic step-group format."""
+    groups = []
+    for group in swim_groups:
+        n = group["count"]
+        metres = group["metres"]
+        recovery = group.get("recovery", 0)
+        if type(n) is not int or n < 1 or type(metres) is not int or metres < 1:
+            raise ValueError("SWIM_GROUP_INVALID_DOSE")
+        if not isinstance(recovery, (int, float)) or recovery < 0:
+            raise ValueError("SWIM_GROUP_INVALID_RECOVERY")
+        rpe = group["rpe"]
+        if len(rpe) != 2 or rpe[0] > rpe[1]:
+            raise ValueError("SWIM_GROUP_INVALID_RPE")
+        steps = [{
+            "name": group["name"],
+            "length": {"value": metres, "unit": "meter"},
+            "targets": [{"minValue": rpe[0], "maxValue": rpe[1]}],
+            "intensityClass": group["klass"],
+            "openDuration": False,
+        }]
+        if n > 1 and recovery > 0:
+            steps.append({
+                "name": "Recupero",
+                "length": {"value": recovery, "unit": "second"},
+                "targets": [{"minValue": 0, "maxValue": 0}],
+                "intensityClass": "rest",
+                "openDuration": False,
+            })
+        groups.append({"count": n, "steps": steps})
+    return groups
+
+
+def build_native_swim_structure(
+    swim_groups: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Shared distance/RPE swim compilation for every training-plan product."""
+    return build_native_repeat_structure(
+        _normalize_native_swim_groups(swim_groups),
+        length_metric="distance", intensity_metric="rpe",
+    )
+
+
+def audit_native_swim_structure(
+    swim_groups: list[dict[str, Any]],
+    structure: dict[str, Any],
+) -> dict[str, Any]:
+    """Product-independent swim audit, including full final recoveries."""
+    normalized = _normalize_native_swim_groups(swim_groups)
+    result = audit_native_repeat_structure(
+        normalized, structure, length_metric="distance", intensity_metric="rpe",
+    )
+    return {
+        "swim_groups": result["groups"],
+        "native_rest_groups": result["native_rest_events"],
+        "native_metres": result["axis_length"],
+    }
+
+
 async def tp_get_libraries() -> dict[str, Any]:
     """List all workout library folders.
 
@@ -134,8 +321,11 @@ async def tp_get_libraries() -> dict[str, Any]:
         return {"libraries": libraries, "count": len(libraries)}
 
 
-async def tp_get_library_items(library_id: str) -> dict[str, Any]:
-    """List templates in a workout library.
+async def tp_get_library_items(
+    library_id: str, native_strength: bool = False,
+    full_details: bool = False, offset: int = 0, limit: int | None = None,
+) -> dict[str, Any]:
+    """List templates in a workout library; optionally return paginated full detail.
 
     Args:
         library_id: Library ID.
@@ -153,7 +343,22 @@ async def tp_get_library_items(library_id: str) -> dict[str, Any]:
             "message": msg,
         }
 
+    if (type(offset) is not int or offset < 0
+            or (limit is not None and (type(limit) is not int or limit <= 0))):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Offset must be non-negative and limit positive."}
+    # A default page size bounds the response, not the number of available models.
+    if full_details and limit is None:
+        limit = 25
+
     async with TPClient() as client:
+        if native_strength:
+            if not full_details and offset == 0 and limit is None:
+                return await get_native_strength_library_items(client, int(validated.workout_id))
+            return await get_native_strength_library_items(
+                client, int(validated.workout_id), full_details=full_details,
+                offset=offset, limit=limit,
+            )
         athlete_id = await client.ensure_athlete_id()
         if not athlete_id:
             return {
@@ -172,8 +377,11 @@ async def tp_get_library_items(library_id: str) -> dict[str, Any]:
                 "message": response.message,
             }
 
-        data = response.data if isinstance(response.data, list) else []
-        items = [
+        if not isinstance(response.data, list):
+            return {"isError": True, "error_code": "API_ERROR",
+                    "message": "Unexpected classic library response."}
+        data = response.data
+        items = data if full_details else [
             {
                 "id": item.get("exerciseLibraryItemId", item.get("id")),
                 "name": item.get("itemName", item.get("name", "")),
@@ -184,6 +392,17 @@ async def tp_get_library_items(library_id: str) -> dict[str, Any]:
             for item in data
         ]
 
+        if full_details or offset or limit is not None:
+            try:
+                items.sort(key=lambda row: int(str(row.get("exerciseLibraryItemId", row.get("id")))))
+            except (TypeError, ValueError, AttributeError):
+                return {"isError": True, "error_code": "PROVIDER_DRIFT",
+                        "message": "Library item has invalid identity."}
+            total = len(items)
+            end = total if limit is None else offset + limit
+            page = items[offset:end]
+            return {"items": page, "count": len(page), "library_id": validated.workout_id,
+                    "total_count": total, "next_offset": end if end < total else None}
         return {
             "items": items,
             "count": len(items),
@@ -192,7 +411,7 @@ async def tp_get_library_items(library_id: str) -> dict[str, Any]:
 
 
 async def tp_get_library_item(library_id: str, item_id: str) -> dict[str, Any]:
-    """Get full template details including structure.
+    """Get full classic or native Strength template details including structure.
 
     Args:
         library_id: Library ID.
@@ -239,11 +458,12 @@ async def tp_get_library_item(library_id: str, item_id: str) -> dict[str, Any]:
             if iid == item_validated.workout_id:
                 return {"item": item}
 
-        return {
-            "isError": True,
-            "error_code": "NOT_FOUND",
-            "message": f"Item {item_validated.workout_id} not found in library {lib_validated.workout_id}.",
-        }
+        if not isinstance(response.data, list):
+            return {"isError": True, "error_code": "API_ERROR",
+                    "message": "Unexpected classic library response."}
+        return await get_native_strength_library_item(
+            client, lib_validated.workout_id, item_validated.workout_id,
+        )
 
 
 async def tp_create_library(name: str) -> dict[str, Any]:
@@ -348,15 +568,21 @@ async def tp_delete_library(library_id: str) -> dict[str, Any]:
 async def tp_create_library_item(
     library_id: str,
     name: str,
-    sport_family_id: int,
-    sport_type_id: int,
+    sport_family_id: int | None = None,
+    sport_type_id: int | None = None,
     duration_hours: float | None = None,
     tss: float | None = None,
     description: str | None = None,
     structure: dict[str, Any] | None = None,
     distance_meters: float | None = None,
+    *,
+    strength_blocks: list[dict[str, Any]] | None = None,
+    strength_duration_seconds: int | None = None,
+    seed_library_id: str | None = None,
+    seed_item_id: str | None = None,
+    dry_run: bool | None = None,
 ) -> dict[str, Any]:
-    """Save a workout template to a library.
+    """Save a classic or native Strength template to a library.
 
     Args:
         library_id: Library ID.
@@ -381,6 +607,48 @@ async def tp_create_library_item(
             "error_code": "VALIDATION_ERROR",
             "message": msg,
         }
+
+    if strength_blocks is not None:
+        if (
+            not isinstance(strength_blocks, list) or not strength_blocks
+            or type(strength_duration_seconds) is not int or strength_duration_seconds <= 0
+            or not isinstance(name, str) or not name.strip()
+            or (description is not None and (not isinstance(description, str) or len(description) > 1000))
+            or not seed_library_id or not seed_item_id
+            or any(value is not None for value in (
+                sport_family_id, sport_type_id, duration_hours, tss, structure, distance_meters,
+            ))
+        ):
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Native Strength requires blocks, title and positive duration in seconds. "
+                               "Provide both seed IDs, use native fields and limit instructions to 1000 characters."}
+        try:
+            seed_library = WorkoutIdInput(workout_id=seed_library_id).workout_id
+            seed_item = WorkoutIdInput(workout_id=seed_item_id).workout_id
+        except (ValidationError, ValueError):
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Provide the library and item IDs of an existing native Strength seed."}
+        async with TPClient() as client:
+            return await create_native_strength_library_item(
+                client, lib_validated.workout_id, seed_library, seed_item, name.strip(),
+                strength_blocks, description, strength_duration_seconds, dry_run is not False,
+            )
+    if (
+        sport_family_id is None or sport_type_id is None
+        or any(value is not None for value in (strength_duration_seconds, seed_library_id, seed_item_id, dry_run))
+    ):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Classic templates require both sport IDs. Strength fields and dry_run are native-only."}
+
+    try:
+        assert_exercise_media_ready(
+            description, sport=normalize_media_sport(sport_family_id),
+            surface="workout-library:create",
+            title=name, structure=structure,
+        )
+    except ExerciseMediaGateError as exc:
+        return {"isError": True, "error_code": "EXERCISE_MEDIA_NOT_READY",
+                "message": str(exc)}
 
     if not name or not name.strip():
         return {
@@ -456,8 +724,13 @@ async def tp_update_library_item(
     workout_type_id: int | None = None,
     workout_sub_type_id: int | None = None,
     distance_meters: float | None = None,
+    strength_duration_seconds: int | None = None,
+    strength_blocks: list[dict[str, Any]] | None = None,
+    prescription_edits: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
+    clear_planned_duration: bool = False,
 ) -> dict[str, Any]:
-    """Edit a workout template.
+    """Edit a classic or native Strength template in place.
 
     Args:
         library_id: Library ID.
@@ -471,10 +744,22 @@ async def tp_update_library_item(
             Use to set the sport on templates that were saved without one.
         workout_sub_type_id: Optional workout subtype id (e.g. 6=Indoor Bike).
         distance_meters: Optional planned distance in meters (non-negative).
+        clear_planned_duration: Explicitly clear the planned time of a native measured-distance
+            classic workout. This isolated operation supports dry-run and preserves the Builder.
 
     Returns:
         Dict with confirmation or error.
     """
+    if type(clear_planned_duration) is not bool:
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "clear_planned_duration must be a boolean."}
+    if clear_planned_duration and any(value is not None for value in (
+        name, duration_hours, tss, description, structure, workout_type_id, workout_sub_type_id,
+        distance_meters, strength_duration_seconds, strength_blocks, prescription_edits,
+    )):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Clear planned duration as an isolated edit."}
+
     try:
         lib_validated = WorkoutIdInput(workout_id=library_id)
         item_validated = WorkoutIdInput(workout_id=item_id)
@@ -516,11 +801,67 @@ async def tp_update_library_item(
                 break
 
         if existing is None:
-            return {
-                "isError": True,
-                "error_code": "NOT_FOUND",
-                "message": f"Item {item_validated.workout_id} not found.",
-            }
+            if clear_planned_duration:
+                return {"isError": True, "error_code": "MEASURED_DISTANCE_REQUIRED",
+                        "message": "A classic measured-distance template is required."}
+            # Only a successful classic read can route to native Strength.
+            # Do not retry denied/failed classic operations on another backend.
+            if not isinstance(get_response.data, list):
+                return {"isError": True, "error_code": "API_ERROR",
+                        "message": "Unexpected classic library response."}
+            native_args: dict[str, Any] = {}
+            if strength_duration_seconds is not None or strength_blocks is not None or prescription_edits is not None:
+                native_args.update(strength_duration_seconds=strength_duration_seconds,
+                                   strength_blocks=strength_blocks, prescription_edits=prescription_edits)
+            if dry_run:
+                native_args["dry_run"] = True
+            return await rename_native_strength_library_item(
+                client, lib_validated.workout_id, item_validated.workout_id, name,
+                title_only=all(value is None for value in (
+                    duration_hours, tss, structure, workout_type_id,
+                    workout_sub_type_id, distance_meters,
+                )),
+                description=description,
+                **native_args,
+            )
+
+        if (dry_run and not clear_planned_duration) or any(value is not None for value in (
+            strength_duration_seconds, strength_blocks, prescription_edits,
+        )):
+            return {"isError": True, "error_code": "UNSUPPORTED_CLASSIC_UPDATE",
+                    "message": "Native strength fields and native preview require a Strength Builder template."}
+        if clear_planned_duration:
+            from tp_mcp.tools.organization import _owned_library, _read_library_inventory
+            from tp_mcp.tools.plan_library_batch import _structure, _valid_planned_extent
+
+            user = await client._get_user_data()
+            owner = user.get("personId") if isinstance(user, dict) else None
+            if type(owner) is not int or owner <= 0:
+                return {"isError": True, "error_code": "AUTH_INVALID",
+                        "message": "Could not confirm the library owner."}
+            inventory, err = await _read_library_inventory(client)
+            if err:
+                return err
+            if not _owned_library(inventory or [], lib_validated.workout_id, owner):
+                return {"isError": True, "error_code": "FORBIDDEN_OR_NOT_FOUND",
+                        "message": "An owned non-default library is required."}
+            if (existing.get("exerciseLibraryId") != lib_validated.workout_id
+                    or not _valid_planned_extent(
+                        existing.get("workoutTypeId"), _structure(existing.get("structure")),
+                        None, existing.get("distancePlanned"),
+                    )
+                    or existing.get("velocityPlanned") is not None):
+                return {"isError": True, "error_code": "MEASURED_DISTANCE_REQUIRED",
+                        "message": "A complete measured-distance Builder with no fixed planned speed is required."}
+            if dry_run:
+                return {"success": True, "dry_run": True, "provider_writes": 0,
+                        "library_id": lib_validated.workout_id, "item_id": item_validated.workout_id,
+                        "current_duration_hours": existing.get("totalTimePlanned"),
+                        "planned_duration_hours": None, "distance_meters": existing.get("distancePlanned")}
+            if "totalTimePlanned" in existing and existing["totalTimePlanned"] is None:
+                return {"success": True, "already_current": True, "readback_verified": True,
+                        "library_id": lib_validated.workout_id, "item_id": item_validated.workout_id}
+            existing["totalTimePlanned"] = None
 
         # Merge updates
         if distance_meters is not None:
@@ -542,6 +883,19 @@ async def tp_update_library_item(
         if workout_sub_type_id is not None:
             existing["workoutSubTypeId"] = workout_sub_type_id
 
+        if description is not None or structure is not None:
+            try:
+                assert_exercise_media_ready(
+                    existing.get("description"),
+                    sport=normalize_media_sport(existing.get("workoutTypeId")),
+                    surface="workout-library:update",
+                    title=str(existing.get("itemName") or ""),
+                    structure=existing.get("structure"),
+                )
+            except ExerciseMediaGateError as exc:
+                return {"isError": True, "error_code": "EXERCISE_MEDIA_NOT_READY",
+                        "message": str(exc)}
+
         put_endpoint = (
             f"/exerciselibrary/v1/libraries/{lib_validated.workout_id}"
             f"/items/{item_validated.workout_id}"
@@ -555,9 +909,51 @@ async def tp_update_library_item(
                 "message": put_response.message,
             }
 
+        # A provider acknowledgement is not proof that the template was saved.
+        readback = await client.get(get_endpoint)
+        items = readback.data
+        if readback.is_error or not isinstance(items, list):
+            return {
+                "isError": True,
+                "error_code": "LIBRARY_UPDATE_READBACK_UNAVAILABLE",
+                "library_id": lib_validated.workout_id,
+                "item_id": item_validated.workout_id,
+                "readback_verified": False,
+                "message": "TrainingPeaks accepted the update, but saved state could not be read.",
+            }
+
+        saved = next(
+            (
+                item for item in items
+                if isinstance(item, dict)
+                and item.get("exerciseLibraryItemId", item.get("id")) == item_validated.workout_id
+            ),
+            {},
+        )
+        expected = dict(existing)
+        observed = dict(saved)
+        # TrainingPeaks may serialize the same Builder as an object or JSON text.
+        for item in (expected, observed):
+            if isinstance(item.get("structure"), str):
+                with suppress(json.JSONDecodeError):
+                    item["structure"] = json.loads(item["structure"])
+
+        if expected != observed:
+            return {
+                "isError": True,
+                "error_code": "LIBRARY_UPDATE_READBACK_MISMATCH",
+                "library_id": lib_validated.workout_id,
+                "item_id": item_validated.workout_id,
+                "readback_verified": False,
+                "message": "The saved template differs from the requested state. Inspect it before retrying.",
+            }
+
         return {
             "success": True,
-            "message": f"Library item {item_validated.workout_id} updated.",
+            "library_id": lib_validated.workout_id,
+            "item_id": item_validated.workout_id,
+            "readback_verified": True,
+            "message": f"Library item {item_validated.workout_id} updated and verified.",
         }
 
 
@@ -583,6 +979,18 @@ def _template_workout_payload(
     }
     if item.get("workoutSubTypeId") is not None:
         payload["workoutSubTypeId"] = item["workoutSubTypeId"]
+    # Validate before any single or bulk athlete write. The gate applies
+    # to ALL Workout Libraries via the same function, with no plan-specific ID.
+    assert_exercise_media_ready(
+        item.get("description"),
+        sport=normalize_media_sport(item.get("workoutTypeId")),
+        surface="workout-library:schedule",
+        title=str(item.get("itemName") or ""),
+        structure=item.get("structure"),
+    )
+    assert_exercise_description_preserved(
+        item, payload, surface="workout-library:schedule",
+    )
     if item.get("structure"):
         # Calendar workouts carry structure as a JSON string
         payload["structure"] = json.dumps(item["structure"])
@@ -592,8 +1000,13 @@ def _template_workout_payload(
 async def tp_schedule_library_workout(
     library_id: str,
     item_id: str,
-    date: str,
+    date: str = "",
     athletes: list[str] | None = None,
+    native_strength: bool = False,
+    dry_run: bool = False,
+    plan_id: int | None = None,
+    week: int | None = None,
+    weekday: int | None = None,
 ) -> dict[str, Any]:
     """Schedule a library template to a calendar date.
 
@@ -630,13 +1043,26 @@ async def tp_schedule_library_workout(
     try:
         from datetime import date as date_type
 
-        date_type.fromisoformat(date)
+        if plan_id is None:
+            date_type.fromisoformat(date)
     except ValueError:
         return {
             "isError": True,
             "error_code": "VALIDATION_ERROR",
             "message": f"Invalid date: {date}",
         }
+
+    if plan_id is not None and (
+        type(plan_id) is not int or plan_id <= 0 or not native_strength
+        or athletes is not None or athlete_override.get() is not None or date
+        or type(week) is not int or week < 1 or type(weekday) is not int or not 0 <= weekday <= 6
+    ):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Use native_strength, week and weekday for Training Plans."}
+
+    if native_strength and athletes is not None:
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Select a single calendar for a native Strength template."}
 
     if athletes is not None:
         if athlete_override.get() is not None:
@@ -661,7 +1087,7 @@ async def tp_schedule_library_workout(
 
     async with TPClient() as client:
         athlete_id: int | None = None
-        if athletes is None:
+        if athletes is None and plan_id is None:
             athlete_id = await client.ensure_athlete_id()
             if not athlete_id:
                 return {
@@ -669,6 +1095,15 @@ async def tp_schedule_library_workout(
                     "error_code": "AUTH_INVALID",
                     "message": "Could not get athlete ID. Re-authenticate.",
                 }
+
+        if native_strength:
+            return await schedule_native_strength_template(
+                client, int(lib_validated.workout_id), int(item_validated.workout_id),
+                athlete_id, date, dry_run, plan_id, week, weekday,
+            )
+        if dry_run:
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Preview is available for native Strength templates."}
 
         # Fetch the template to copy
         items_endpoint = f"/exerciselibrary/v2/libraries/{lib_validated.workout_id}/items"
@@ -701,6 +1136,13 @@ async def tp_schedule_library_workout(
                     f"library {lib_validated.workout_id}."
                 ),
             }
+
+        # One shared preflight before either the single or multi-athlete copy.
+        try:
+            _template_workout_payload(item, date, athlete_id or 0)
+        except ExerciseMediaGateError as exc:
+            return {"isError": True, "error_code": "EXERCISE_MEDIA_NOT_READY",
+                    "message": str(exc)}
 
         if athletes is not None:
             return await _schedule_item_bulk(client, item, date, athletes)

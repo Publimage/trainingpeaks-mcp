@@ -21,6 +21,14 @@ def _strip_datetime_to_date(v: Any) -> Any:
 DateOnly = Annotated[date_type, BeforeValidator(_strip_datetime_to_date)]
 
 
+def _provider_visibility(v: Any) -> bool | None:
+    """Preserve explicit provider booleans; unknown is never visible by default."""
+    return v if isinstance(v, bool) else None
+
+
+ProviderVisibility = Annotated[bool | None, BeforeValidator(_provider_visibility)]
+
+
 # Maps a TrainingPeaks base-sport id (``workoutTypeValueId``) to a sport name.
 #
 # The v6 workouts endpoints (list and single detail) do NOT return the legacy
@@ -98,6 +106,7 @@ class WorkoutSummary(BaseModel):
     distance_planned: float | None = Field(default=None, alias="distancePlanned")
     distance_actual: float | None = Field(default=None, alias="distance")
     completed: bool | None = Field(default=None)
+    is_hidden: ProviderVisibility = Field(default=None, alias="isHidden")
     description: str | None = None
 
     @property
@@ -173,6 +182,7 @@ class WorkoutDetail(BaseModel):
     avg_cadence: float | None = Field(default=None, alias="cadenceAverage")
     elevation_gain: float | None = Field(default=None, alias="elevationGain")
     completed: bool | None = Field(default=None)
+    is_hidden: ProviderVisibility = Field(default=None, alias="isHidden")
     structure: dict[str, Any] | None = None
 
     @property

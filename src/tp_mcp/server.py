@@ -27,13 +27,21 @@ from mcp.types import (
 from tp_mcp import __version__, apps
 from tp_mcp.auth import get_credential, validate_auth
 from tp_mcp.client.context import athlete_override
+from tp_mcp.private_bridge import maybe_start_private_bridge
 from tp_mcp.tools import (
     tp_add_athletes_to_group,
     tp_add_note_comment,
     tp_add_workout_comment,
     tp_analyze_workout,
+    tp_add_training_plan_library_workout,
+    tp_batch_add_training_plan_library_workouts,
+    tp_add_training_plan_note,
+    tp_attach_native_note_pdf,
     tp_apply_training_plan,
+    tp_copy_training_plan_to_athlete,
     tp_auth_status,
+    tp_create_training_plan,
+    tp_delete_training_plan_other,
     tp_copy_workout,
     tp_create_availability,
     tp_create_equipment,
@@ -42,6 +50,10 @@ from tp_mcp.tools import (
     tp_create_library,
     tp_create_library_item,
     tp_create_note,
+    tp_batch_add_intermediate_strength,
+    tp_batch_add_beginner_strength,
+    tp_batch_delete_beginner_classic_strength,
+    tp_create_strength_plan_lab_probe,
     tp_create_strength_workout,
     tp_create_workout,
     tp_create_zones,
@@ -58,6 +70,8 @@ from tp_mcp.tools import (
     tp_get_athlete_settings,
     tp_get_atp,
     tp_get_availability,
+    tp_get_coaching_radar,
+    tp_publish_public_asset,
     tp_get_equipment,
     tp_get_events,
     tp_get_fitness,
@@ -65,6 +79,21 @@ from tp_mcp.tools import (
     tp_get_libraries,
     tp_get_library_item,
     tp_get_library_items,
+    tp_ironman_operator,
+    tp_get_ironman_publisher_status,
+    tp_list_plan_folders,
+    tp_copy_training_plan,
+    tp_create_plan_folder,
+    tp_delete_training_plan,
+    tp_copy_library_items,
+    tp_delete_library_items,
+    tp_rename_library,
+    tp_rename_plan_folder,
+    tp_move_training_plans,
+    tp_rename_training_plan,
+    tp_move_athletes_between_groups,
+    tp_move_library_items,
+    tp_sync_intermediate_native_notes,
     tp_get_metrics,
     tp_get_next_event,
     tp_get_note,
@@ -77,10 +106,12 @@ from tp_mcp.tools import (
     tp_get_strength_workout,
     tp_get_strength_workouts,
     tp_get_training_plan,
+    tp_get_training_plan_notes,
     tp_get_training_plan_workouts,
     tp_get_weekly_summary,
     tp_get_workout,
     tp_get_workout_comments,
+    tp_get_workout_fit_data,
     tp_get_workout_note,
     tp_get_workout_prs,
     tp_get_workout_types,
@@ -98,6 +129,7 @@ from tp_mcp.tools import (
     tp_rename_group,
     tp_reorder_workouts,
     tp_schedule_library_workout,
+    tp_save_custom_exercise,
     tp_search_exercises,
     tp_set_workout_note,
     tp_unpair_workout,
@@ -114,7 +146,13 @@ from tp_mcp.tools import (
     tp_upload_workout_file,
     tp_validate_structure,
 )
+from tp_mcp.tools.classic_visibility import set_classic_visibility
+from tp_mcp.tools.zone_restore import tp_restore_zone_set
+from tp_mcp.tools.zone_lifecycle import tp_get_zone_snapshot, tp_manage_zone_set
+from tp_mcp.tools.test_threshold import tp_find_threshold_tests, tp_propose_test_threshold
 from tp_mcp.tools.events import EVENT_TYPES
+from tp_mcp.tools.plan_athlete_revision import tp_revise_transferred_classic_workouts
+from tp_mcp.tools.plan_library_revision import tp_revise_training_plan_library_workouts
 from tp_mcp.tools.workouts import SPORT_TYPE_MAP
 
 # Configure logging to stderr (stdout is used for MCP protocol)
@@ -279,12 +317,20 @@ TOOLS = [
         description=(
             "Update fields of an existing workout. Supports the same simplified "
             "interval structure format as tp_create_workout plus an optional native "
-            "structured_workout payload, then fetches existing, merges, and saves."
+            "structured_workout payload, then fetches existing, merges, and saves. "
+            "For classic calendar batch visibility, supply athlete, is_hidden and either workout_ids "
+            "or start_date and end_date. Preview by default, then execute with its exact digest."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Workout ID"},
+                "workout_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                                "description": "Explicit classic IDs for batch visibility only."},
+                "start_date": {"type": "string", "format": "date", "description": "Inclusive batch start date."},
+                "end_date": {"type": "string", "format": "date", "description": "Inclusive batch end date."},
+                "dry_run": {"type": "boolean", "default": True, "description": "Preview batch visibility."},
+                "expected_preview_digest": {"type": "string", "description": "Digest from the batch preview."},
                 "sport": {"type": "string", "enum": list(SPORT_TYPE_MAP.keys())},
                 "subtype_id": {"type": "integer"},
                 "title": {"type": "string"},
@@ -311,7 +357,11 @@ TOOLS = [
                     "description": RAW_STRUCTURE_DESCRIPTION,
                 },
             },
-            "required": ["workout_id"],
+            "anyOf": [
+                {"required": ["workout_id"]},
+                {"required": ["workout_ids", "is_hidden"]},
+                {"required": ["start_date", "end_date", "is_hidden"]},
+            ],
         },
     ),
     Tool(
@@ -328,15 +378,20 @@ TOOLS = [
     ),
     Tool(
         name="tp_copy_workout",
-        description="Copy a workout to a new date. Copies structure, description, planned fields.",
+        description="Copy a workout to a calendar date or save native Strength to an undated library.",
         input_schema={
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Source workout ID"},
-                "target_date": {"type": "string", "description": "YYYY-MM-DD"},
+                "target_date": {
+                    "type": "string", "description": "YYYY-MM-DD for calendar copies. Omit for library copies.",
+                },
+                "library_id": {"type": "integer", "description": "Native Strength destination library."},
+                "source_plan_id": {"type": "integer", "description": "Source plan for native library copy."},
+                "dry_run": {"type": "boolean", "description": "Preview native library copy."},
                 "title": {"type": "string", "description": "Optional title override"},
             },
-            "required": ["workout_id", "target_date"],
+            "required": ["workout_id"],
         },
     ),
     Tool(
@@ -478,6 +533,52 @@ TOOLS = [
         },
     ),
     Tool(
+        name="tp_get_workout_fit_data",
+        description=(
+            "Read and decode the original .FIT/.FIT.gz file attached to a completed workout. "
+            "Read-only fallback when TrainingPeaks chart analysis is unavailable. "
+            "Returns session/lap/length/event messages plus sampled record time-series."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "workout_id": {"type": "string", "description": "Workout ID"},
+                "file_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional FIT file ID from tp_get_workout. If omitted, the tool auto-selects "
+                        "when exactly one FIT file exists."
+                    ),
+                },
+                "sample_seconds": {
+                    "type": "integer",
+                    "enum": [1, 5, 10, 30, 60],
+                    "default": 10,
+                    "description": "Downsample record messages by elapsed-time bucket.",
+                },
+                "start_seconds": {
+                    "type": "number",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Start of returned time window in elapsed seconds.",
+                },
+                "end_seconds": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Optional end of returned time window in elapsed seconds.",
+                },
+                "max_records": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5000,
+                    "default": 1800,
+                    "description": "Maximum sampled record messages returned to the caller.",
+                },
+            },
+            "required": ["workout_id"],
+        },
+    ),
+    Tool(
         name="tp_delete_workout_file",
         description="Delete a workout file by file_id. Get file_id from tp_get_workout device_files/attachment_files.",
         input_schema={
@@ -541,11 +642,70 @@ TOOLS = [
     ),
     Tool(
         name="tp_analyze_workout",
-        description="Get workout analysis: metrics, zones, laps. Saves full time-series to JSON file.",
+        description=(
+            "Get workout analysis: metrics, zones, laps and sampled time-series. "
+            "Full chart data is also saved to a JSON file."
+        ),
         input_schema={
             "type": "object",
-            "properties": {"workout_id": {"type": "string"}},
+            "properties": {
+                "workout_id": {"type": "string"},
+                "sample_seconds": {
+                    "type": "integer",
+                    "enum": [1, 5, 10, 30, 60],
+                    "default": 30,
+                    "description": "Inline time-series sampling interval in elapsed seconds.",
+                },
+                "max_time_series_points": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5000,
+                    "default": 2000,
+                    "description": "Safety cap for inline sampled chart points.",
+                },
+            },
             "required": ["workout_id"],
+        },
+    ),
+    Tool(
+        name="tp_get_coaching_radar",
+        description=(
+            "Read the latest persisted IRONMAN Coaching Radar report for an athlete. "
+            "The report is produced by the private Prefect staging pipeline; this tool performs no TrainingPeaks write."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "athlete_id": {"type": "string", "description": "TrainingPeaks athlete ID"}
+            },
+            "required": ["athlete_id"],
+        },
+    ),
+    Tool(
+        name="tp_publish_public_asset",
+        description=(
+            "Publish one approved IRONMAN image asset to the configured DigitalOcean Space. "
+            "Accepts only allowlisted temporary HTTPS source hosts and safe versioned object prefixes. "
+            "Never overwrites different existing bytes; performs public hash readback after upload."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source_url": {
+                    "type": "string",
+                    "description": "Temporary HTTPS URL for the approved image bytes.",
+                },
+                "object_key": {
+                    "type": "string",
+                    "description": "Versioned object path under brand/, trainingpeaks/, shared/, or web/.",
+                },
+                "content_type": {
+                    "type": "string",
+                    "enum": ["image/png", "image/jpeg", "image/webp"],
+                    "default": "image/png",
+                },
+            },
+            "required": ["source_url", "object_key"],
         },
     ),
     # --- Fitness & Summary ---
@@ -594,6 +754,251 @@ TOOLS = [
     # --- Training Plans (multi-week Plan Store / "My Plans" — distinct from
     #     workout libraries and the ATP) ---
     Tool(
+        name="tp_list_plan_folders",
+        description="List native Training Plan folders plus virtual My Plans, with provider plan membership.",
+        input_schema={
+            "type": "object",
+            "properties": {"include_plans": {"type": "boolean", "default": True}},
+            "required": [],
+        },
+    ),
+    Tool(
+        name="tp_copy_training_plan",
+        description=("Copy one Training Plan using TrainingPeaks' native asynchronous whole-plan copy command. "
+                     "The new plan is verified by provider readback and copy status; ambiguous POSTs are reconciled, never blindly retried."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer"},
+                "title": {"type": "string", "maxLength": 100},
+            },
+            "required": ["plan_id", "title"],
+        },
+    ),
+    Tool(
+        name="tp_delete_training_plan",
+        description=("Delete one private, unpriced Training Plan only after exact ID+title preflight. "
+                     "Public or priced plans are blocked. Provider inventory absence is the authoritative immediate readback; no blind retry."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer"},
+                "expected_title": {"type": "string"},
+            },
+            "required": ["plan_id", "expected_title"],
+        },
+    ),
+    Tool(
+        name="tp_create_plan_folder",
+        description="Create a native Training Plan folder. Idempotent by exact name and provider-readback verified.",
+        input_schema={
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    ),
+    Tool(
+        name="tp_rename_plan_folder",
+        description="Rename a native Training Plan folder; provider readback is mandatory before success.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "folder_id": {"type": "string"},
+                "name": {"type": "string"},
+            },
+            "required": ["folder_id", "name"],
+        },
+    ),
+    Tool(
+        name="tp_move_training_plans",
+        description=("Move one or more Training Plans using native provider folder membership. "
+                     "Use a custom folder UUID or 'my_plans' as destination. "
+                     "Does not recreate or modify plan content; every mutation is read back."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+                "to_folder_id": {"type": "string"},
+            },
+            "required": ["plan_ids", "to_folder_id"],
+        },
+    ),
+    Tool(
+        name="tp_rename_training_plan",
+        description=("Rename one Training Plan using a title-only provider update. "
+                     "Verifies the title and that all other plan metadata remain unchanged."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer"},
+                "title": {"type": "string"},
+            },
+            "required": ["plan_id", "title"],
+        },
+    ),
+    Tool(
+        name="tp_create_training_plan",
+        description=("EXPERIMENTAL: create one private, unpriced [MCP TEST] Training Plan. "
+                     "Ordinary lab plans are 1-2 weeks; the exact named Intermediate "
+                     "archive pilot may be 24 weeks starting 2027-01-04. "
+                     "No athlete calendar writes; never retry ambiguous POST."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Any nonempty native note title"},
+                "start_date": {"type": "string", "description": "Monday YYYY-MM-DD"},
+                "week_count": {"type": "integer", "minimum": 1, "maximum": 24,
+                               "description": "1-2 for ordinary private lab plans; 24 only for the locked [MCP TEST] IRONMAN Intermediate 24W - Archive Pilot, anchored 2027-01-04"},
+                "description": {"type": "string"},
+            },
+            "required": ["title", "start_date"],
+        },
+    ),
+    Tool(
+        name="tp_add_training_plan_library_workout",
+        description=("Insert one [MCP TEST] Workout Library template in a private "
+                     "[MCP TEST] Training Plan at an in-range plan date. "
+                     "Does NOT apply to any athlete."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer"},
+                "library_id": {"type": "string"},
+                "item_id": {"type": "string"},
+                "workout_date": {"type": "string", "description": "YYYY-MM-DD inside plan"},
+            },
+            "required": ["plan_id", "library_id", "item_id", "workout_date"],
+        },
+    ),
+    Tool(
+        name="tp_batch_add_training_plan_library_workouts",
+        description=("Insert 1-25 existing structured library items into a selected owned private Training Plan. "
+                     "Pass expected_plan_title and preview first, then execute with expected_preview_digest. "
+                     "Week and weekday are relative (0=Monday). No athlete calendar writes."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer", "minimum": 1},
+                "expected_plan_title": {"type": "string", "description": "Exact title of the selected plan."},
+                "expected_preview_digest": {"type": "string", "description": "Digest returned by preview."},
+                "dry_run": {"type": "boolean", "default": True},
+                "items": {"type": "array", "minItems": 1, "maxItems": 25,
+                          "items": {"type": "object",
+                                    "properties": {
+                                        "library_id": {"type": "string"},
+                                        "item_id": {"type": "string"},
+                                        "week": {"type": "integer", "minimum": 1},
+                                        "day": {"type": "integer", "minimum": 0, "maximum": 6},
+                                        "expected_title": {"type": "string"},
+                                    },
+                                    "required": ["library_id", "item_id", "week", "day",
+                                                 "expected_title"]}},
+            },
+            "required": ["plan_id", "items"],
+        },
+    ),
+    Tool(
+        name="tp_revise_training_plan_library_workouts",
+        description=("Review and apply current Workout Library values to explicitly selected classic structured "
+                     "workouts in an owned private Training Plan, preserving IDs and local edits. Supply verified "
+                     "values from the prior template revision in baseline. Only fields in baseline are eligible; "
+                     "unverifiable prior values must be omitted. Preview first, then use its exact digest. "
+                     "No calendar athlete or library writes."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer", "minimum": 1},
+                "expected_plan_title": {"type": "string"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_preview_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "items": {"type": "array", "minItems": 1, "maxItems": 25, "items": {
+                    "type": "object",
+                    "properties": {
+                        "workout_id": {"type": "integer", "minimum": 1},
+                        "workout_date": {"type": "string", "format": "date",
+                                         "description": "Exact provider date from the plan workout reader."},
+                        "expected_workout_title": {"type": "string"},
+                        "library_id": {"type": "integer", "minimum": 1},
+                        "item_id": {"type": "integer", "minimum": 1},
+                        "expected_source_title": {"type": "string"},
+                        "baseline": {"type": "object", "additionalProperties": False, "properties": {
+                            "title": {"type": "string"},
+                            "description": {"type": ["string", "null"]},
+                            "structure": {"type": "object"},
+                            "totalTimePlanned": {"type": "number", "description": "Planned duration in hours."},
+                            "distancePlanned": {"type": ["number", "null"], "description": "Planned meters."},
+                            "tssPlanned": {"type": ["number", "null"]},
+                            "ifPlanned": {"type": ["number", "null"]},
+                        }, "description": "For Builder changes provide all five planned structure and metric fields."},
+                    },
+                    "required": ["workout_id", "workout_date", "expected_workout_title", "library_id", "item_id",
+                                 "expected_source_title", "baseline"],
+                    "additionalProperties": False,
+                }},
+            },
+            "required": ["plan_id", "expected_plan_title", "items"],
+            "additionalProperties": False,
+        },
+    ),
+    Tool(
+        name="tp_add_training_plan_note",
+        description=("Create a native calendar note on any coach-owned Training Plan "
+                     "with an arbitrary nonempty title; checks identity, date range and duplicates."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer"},
+                "note_date": {"type": "string", "description": "YYYY-MM-DD inside plan"},
+                "title": {"type": "string", "description": "Must begin with [MCP TEST]"},
+                "description": {"type": "string"},
+            },
+            "required": ["plan_id", "note_date", "title", "description"],
+        },
+    ),
+    Tool(
+        name="tp_attach_native_note_pdf",
+        description=("Attach one verified binary PDF to an existing native Calendar Note, "
+                     "either on a coach-owned Training Plan or on a roster-verified athlete. "
+                     "Uses a short-lived trusted HTTPS source, checks SHA256/size, note identity, "
+                     "duplicate filename, and independent post-write provider readback. "
+                     "No overwrite; do not retry an uncertain upload."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "target_type": {"type": "string", "enum": ["plan", "athlete"]},
+                "target_id": {"type": "integer", "description": "Exact Training Plan or athlete ID"},
+                "note_id": {"type": "integer", "description": "Exact existing native note ID"},
+                "expected_note_title": {"type": "string", "description": "Existing note title; mandatory for athlete"},
+                "expected_note_date": {"type": "string", "description": "YYYY-MM-DD; mandatory for athlete"},
+                "file_name": {"type": "string", "description": "PDF attachment filename"},
+                "source_url": {"type": "string", "description": "Trusted short-lived OpenAI signed file URL"},
+                "expected_sha256": {"type": "string", "description": "Lowercase SHA256 of the PDF"},
+                "expected_size_bytes": {"type": "integer", "description": "Exact file size in bytes"},
+            },
+            "required": ["target_type", "target_id", "note_id", "file_name",
+                         "source_url", "expected_sha256", "expected_size_bytes"],
+        },
+    ),
+    Tool(
+        name="tp_delete_training_plan_other",
+        description=("EXPERIMENTAL AND FAIL-CLOSED. Dry-run one exact obsolete "
+                     "one-minute Other card in private Intermediate plan 684463. "
+                     "Read native-note twin and verify all 13 real workouts + 8 "
+                     "native notes. dry_run=false remains DISABLED until a "
+                     "browser-confirmed plan-specific DELETE endpoint is installed. "
+                     "Never deletes an athlete calendar workout."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer", "description": "Must be 684463"},
+                "expected_title": {"type": "string", "description": "Exact [MCP TEST] Other title from plan reader"},
+                "dry_run": {"type": "boolean", "default": True,
+                            "description": "True is read-only; false is blocked until plan-specific DELETE route is verified"},
+            },
+            "required": ["plan_id", "expected_title"],
+        },
+    ),
+    Tool(
         name="tp_list_training_plans",
         description="List the coach's authored multi-week training plans (id, title, "
                     "weeks, workout count, total hours, category, price).",
@@ -612,9 +1017,9 @@ TOOLS = [
         },
     ),
     Tool(
-        name="tp_get_training_plan_workouts",
-        description="All workouts of a training plan laid out by week/day "
-                    "(sport, title, description, duration, TSS, has_structure).",
+        name="tp_get_training_plan_notes",
+        description=("Read native calendar notes from one Training Plan (date, title, "
+                     "description, and relative week/day); does not touch athlete calendars."),
         input_schema={
             "type": "object",
             "properties": {
@@ -624,10 +1029,27 @@ TOOLS = [
         },
     ),
     Tool(
+        name="tp_get_training_plan_workouts",
+        description="Read a Training Plan calendar: all workouts by week/day "
+                    "(sport, title, description, duration, TSS, has_structure), "
+                    "plus native plan calendar notes with separate notes-readback status. "
+                    "Optionally include native Strength IDs and reconcile the provider count. Read-only.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "plan_id": {"type": "integer", "description": "Plan id"},
+                "include_native_strength": {"type": "boolean", "default": False},
+            },
+            "required": ["plan_id"],
+        },
+    ),
+    Tool(
         name="tp_apply_training_plan",
-        description="Apply a training plan to an athlete's calendar from a start date "
-                    "by copying each plan workout (with structure) to start_date + its "
-                    "relative day. Targets the athlete given via the athlete parameter.",
+        description="LAB ONLY: synthetically COPY three [MCP TEST] Training Plan workouts "
+                    "from plan 684206 to athlete 941614 (Piattaforma TEST), starting "
+                    "2027-06-21. Requires an empty sandbox; never applies a native "
+                    "linked TrainingPeaks plan or copies its calendar notes. "
+                    "Rejects all other plans, athletes and dates.",
         input_schema={
             "type": "object",
             "properties": {
@@ -692,6 +1114,104 @@ TOOLS = [
                 "swim_threshold_pace": {"type": "string", "description": "e.g. '1:45/100m'"},
             },
             "required": [],
+        },
+    ),
+    Tool(
+        name="tp_manage_zone_set",
+        description=(
+            "Guarded lifecycle of one exact athlete zone group. Calculate/create/change method and threshold, "
+            "delete a non-default group, or restore a full saved group including method and anchors. "
+            "Native units W, bpm or m/s. Supply complete current metric array; preview first, "
+            "then execute with exact digest. Returns full rollback snapshots and verifies all zone arrays."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "metric": {"type": "string", "enum": ["power", "heartrate", "speed"]},
+                "workout_type_id": {"type": "integer", "minimum": 0},
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "expected_groups": {"type": "array", "items": {"type": "object"}},
+                "action": {"type": "string", "enum": ["calculate", "delete", "restore"]},
+                "calculation_method": {"type": "integer"},
+                "threshold": {"type": "number"},
+                "maximum_heart_rate": {"type": "integer"},
+                "resting_heart_rate": {"type": "integer"},
+                "distance": {"type": "integer"},
+                "restore_snapshot": {"type": "object"},
+                "restore_index": {"type": "integer"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_preview_digest": {"type": "string"},
+            },
+            "required": ["metric", "workout_type_id", "expected_athlete_id", "expected_groups", "action"],
+        },
+    ),
+    Tool(
+        name="tp_get_zone_snapshot",
+        description="Read a private rollback snapshot by its digest for the explicitly targeted athlete.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "snapshot_id": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "snapshot_id"],
+        },
+    ),
+    Tool(
+        name="tp_find_threshold_tests",
+        description="Read completed test candidates for the explicit athlete/date range. Title hints only; no writes.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer"},
+                "start_date": {"type": "string"},
+                "end_date": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "start_date", "end_date"],
+        },
+    ),
+    Tool(
+        name="tp_propose_test_threshold",
+        description=(
+            "Read actual FIT lap evidence for a completed test and calculate a field threshold proposal. "
+            "Explicit zero-based contiguous lap index groups required; review before any settings write. "
+            "No planned averages, unrelated peaks or automatic method selection. Read-only."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "expected_athlete_id": {"type": "integer"},
+                "workout_id": {"type": "string"},
+                "protocol": {"type": "string", "enum": [
+                    "bike_2x8", "bike_20", "run_5k", "swim_css", "swim_t1000", "swim_t1500", "swim_t2000"
+                ]},
+                "lap_groups": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                "file_id": {"type": "string"},
+            },
+            "required": ["expected_athlete_id", "workout_id", "protocol", "lap_groups"],
+        },
+    ),
+    Tool(
+        name="tp_restore_zone_set",
+        description=(
+            "Restore one existing athlete zone set from an exact prior snapshot, without "
+            "recalculating bands. Requires the explicit numeric athlete ID, current and "
+            "original snapshots. Preview by default; execute only with its exact digest. "
+            "Restores numerical threshold and bands only; other groups and method unchanged."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "metric": {"type": "string", "enum": ["power", "heartrate", "speed"]},
+                "workout_type_id": {"type": "integer", "minimum": 0},
+                "expected_athlete_id": {"type": "integer", "minimum": 1},
+                "expected_current": {"type": "object", "description": "Exact current group from settings"},
+                "restore_snapshot": {"type": "object", "description": "Exact saved prior group"},
+                "dry_run": {"type": "boolean", "default": True},
+                "expected_preview_digest": {"type": "string", "description": "Required for execution"},
+            },
+            "required": ["metric", "workout_type_id", "expected_athlete_id",
+                         "expected_current", "restore_snapshot"],
         },
     ),
     Tool(
@@ -1093,7 +1613,73 @@ TOOLS = [
             "required": [],
         },
     ),
+    # --- Truly read-only IRONMAN publisher state (separate from operator) ---
+    Tool(
+        name="tp_get_ironman_publisher_status",
+        description=(
+            "Read the local IRONMAN Training Plan publisher readiness state, "
+            "its two registered jobs and whether a reviewed manifest is active. "
+            "Never executes jobs or shell commands, checks out code, changes "
+            "local files or writes to TrainingPeaks. A healthy status does NOT "
+            "mean a plan write has been verified."
+        ),
+        input_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    # --- IRONMAN Cloud Operator ---
+    Tool(
+        name="tp_ironman_operator",
+        description=(
+            "Execute a revision-pinned, GitHub-reviewed IRONMAN job using the existing "
+            "DigitalOcean TrainingPeaks cloud runtime. Does not accept arbitrary "
+            "commands or paths. Defaults to read-only preview; execute verifies "
+            "authenticated coach owner 2116886, trusted repo and exact commit, "
+            "runs approved tests then executes registered task. Native Strength "
+            "Library audit job: native_strength_library_audit. A guarded-write "
+            "job requires explicit exact scope acknowledgement. The job may "
+            "alter the repo checkout, but does not restart the MCP tunnel."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "job": {"type": "string", "minLength": 3,
+                        "description": "Approved named job in data/ironman_operator_jobs.json."},
+                "revision": {"type": "string", "minLength": 40, "maxLength": 40,
+                             "description": "Pinned full SHA of trusted GitHub branch tip."},
+                "operation": {"type": "string", "enum": ["preview", "execute"],
+                              "default": "preview"},
+                "ack_scope": {"type": "string",
+                              "description": "Required only for explicitly approved guarded-write jobs."},
+                "target_plan_id": {"type": "integer", "minimum": 1,
+                                   "description": "For reviewed_plan_patch_preview/publish execution: independently confirmed live Training Plan ID, required and matched to the reviewed payload before provider access."},
+            },
+            "required": ["job", "revision"],
+        },
+    ),
     # --- Workout Library ---
+    Tool(
+        name="tp_sync_intermediate_native_notes",
+        description=(
+            "Guarded native TrainingPeaks NoteTemplate library publisher for the "
+            "private [MCP TEST] Intermediate plan 684602. Default preview is "
+            "READ-ONLY. mode=probe creates ONE disposable LAB NoteTemplate in "
+            "library 3890637; mode=publish writes approved notes exclusively "
+            "to IRONMAN MASTER | Note (3892900), after LAB type-canary and "
+            "live plan/content readback. Does NOT touch athlete calendars "
+            "or edit source notes. Never retries ambiguous POST."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["preview", "probe", "publish"],
+                         "default": "preview"},
+                "ack_library_id": {"type": "integer",
+                                   "description": "3890637 for probe; 3892900 for publish."},
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 35,
+                              "default": 35},
+            },
+            "required": [],
+        },
+    ),
     Tool(
         name="tp_get_libraries",
         description="List workout library folders.",
@@ -1102,12 +1688,20 @@ TOOLS = [
     Tool(
         name="tp_get_library_items",
         description=(
-            "List the workout templates in one library (slim listing). library_id from tp_get_libraries. For a "
-            "template's full interval structure use tp_get_library_item."
+            "List workout templates in one library. library_id from tp_get_libraries. "
+            "Set native_strength for native Strength Builder. Set full_details=true for full raw templates "
+            "with description and Builder, paginated by offset and limit (default page 25). "
+            "The response supplies total_count and next_offset when paginated."
         ),
         input_schema={
             "type": "object",
-            "properties": {"library_id": {"type": "string"}},
+            "properties": {
+                "library_id": {"type": "string"},
+                "native_strength": {"type": "boolean"},
+                "full_details": {"type": "boolean"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1},
+            },
             "required": ["library_id"],
         },
     ),
@@ -1139,6 +1733,68 @@ TOOLS = [
         },
     ),
     Tool(
+        name="tp_rename_library",
+        description="Rename one coach-owned Workout Library and verify the provider result.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "library_id": {"type": "string"},
+                "name": {"type": "string"},
+            },
+            "required": ["library_id", "name"],
+        },
+    ),
+    Tool(
+        name="tp_copy_library_items",
+        description=(
+            "Copy reusable templates between coach-owned Workout Libraries. "
+            "Automatically preserves classic structured workouts and native StructuredStrength "
+            "using the correct provider backend; provider readback is mandatory."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source_library_id": {"type": "string"},
+                "to_library_id": {"type": "string"},
+                "item_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+            },
+            "required": ["source_library_id", "to_library_id", "item_ids"],
+        },
+    ),
+    Tool(
+        name="tp_move_library_items",
+        description=(
+            "Move reusable templates between coach-owned Workout Libraries without recreating them. "
+            "Supports classic/structured workouts and native StructuredStrength, selecting the native route "
+            "from provider type and verifying source/destination after every move."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "source_library_id": {"type": "string"},
+                "to_library_id": {"type": "string"},
+                "item_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+            },
+            "required": ["source_library_id", "to_library_id", "item_ids"],
+        },
+    ),
+    Tool(
+        name="tp_delete_library_items",
+        description=(
+            "Permanently delete exact reusable templates from one coach-owned Workout Library. "
+            "Supports classic items and native StructuredStrength. This does NOT delete athlete calendar workouts. "
+            "Every deletion is provider-readback verified."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "library_id": {"type": "string"},
+                "item_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+            },
+            "required": ["library_id", "item_ids"],
+        },
+    ),
+    Tool(
         name="tp_delete_library",
         description=(
             "Permanently delete a library AND every template inside it - irreversible, and there is no per- "
@@ -1152,7 +1808,12 @@ TOOLS = [
     ),
     Tool(
         name="tp_create_library_item",
-        description="Save a workout template to a library.",
+        description=(
+            "Create a classic template or undated native Strength Builder template in a coach-owned library. "
+            "For native Strength use strength_blocks, strength_duration_seconds, seed_library_id and seed_item_id. "
+            "The seed is a native template identified with tp_get_library_items(native_strength=true). "
+            "Native calls default to read-only preview; use dry_run=false only when creation is approved."
+        ),
         input_schema={
             "type": "object",
             "properties": {
@@ -1171,13 +1832,25 @@ TOOLS = [
                 "tss": {"type": "number"},
                 "description": {"type": "string"},
                 "structure": {"type": "object", "description": "Interval structure (nested object)"},
+                "strength_blocks": {
+                    "type": "array", "minItems": 1, "items": {"type": "object"},
+                    "description": "Same ordered blocks, exercise IDs, notes and sets as tp_create_strength_workout.",
+                },
+                "strength_duration_seconds": {"type": "integer", "minimum": 1},
+                "seed_library_id": {"type": "string"},
+                "seed_item_id": {"type": "string"},
+                "dry_run": {"type": "boolean", "description": "Native Strength only. Defaults to true."},
             },
-            "required": ["library_id", "name", "sport_family_id", "sport_type_id"],
+            "required": ["library_id", "name"],
+            "oneOf": [
+                {"required": ["sport_family_id", "sport_type_id"], "not": {"required": ["strength_blocks"]}},
+                {"required": ["strength_blocks", "strength_duration_seconds", "seed_library_id", "seed_item_id"]},
+            ],
         },
     ),
     Tool(
         name="tp_update_library_item",
-        description="Edit a workout template.",
+        description="Edit a classic or native Strength workout template in place.",
         input_schema={
             "type": "object",
             "properties": {
@@ -1197,6 +1870,22 @@ TOOLS = [
                     ),
                 },
                 "workout_sub_type_id": {"type": "integer"},
+                "strength_duration_seconds": {"type": "integer", "minimum": 1},
+                "strength_blocks": {"type": "array", "minItems": 1, "items": {"type": "object"},
+                                    "description": "Replacement native blocks. Requires recalculated duration."},
+                "prescription_edits": {"type": "array", "minItems": 1, "items": {"type": "object"},
+                                       "description": "Edit block_id, prescription_id, set_id, parameter and value."},
+                "clear_planned_duration": {
+                    "type": "boolean",
+                    "description": (
+                        "Explicit isolated edit: clear planned time of an owned classic measured-distance "
+                        "template; preserve its Builder and distance."
+                    ),
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview a native Strength update or a planned-duration clear.",
+                },
             },
             "required": ["library_id", "item_id"],
         },
@@ -1212,7 +1901,12 @@ TOOLS = [
             "properties": {
                 "library_id": {"type": "string"},
                 "item_id": {"type": "string"},
-                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "date": {"type": "string", "description": "YYYY-MM-DD for athlete calendar only."},
+                "week": {"type": "integer", "minimum": 1, "description": "Relative plan week."},
+                "weekday": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Monday=0."},
+                "plan_id": {"type": "integer", "description": "Target plan for a native Strength copy."},
+                "native_strength": {"type": "boolean", "description": "Use the native Strength template."},
+                "dry_run": {"type": "boolean", "description": "Preview a native Strength copy without saving."},
                 "athletes": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -1224,7 +1918,7 @@ TOOLS = [
                     ),
                 },
             },
-            "required": ["library_id", "item_id", "date"],
+            "required": ["library_id", "item_id"],
         },
     ),
     Tool(
@@ -1239,13 +1933,19 @@ TOOLS = [
     Tool(
         name="tp_search_exercises",
         description=(
-            "Search the built-in strength exercise library by name (offline). "
-            "Returns library exercise IDs to use in tp_create_strength_workout, "
-            "plus each exercise's native parameters and a demo video URL."
+            "Search standard and coach-created Strength Builder exercises with scope=all, or read by ID. "
+            "Returns exercise IDs for tp_create_strength_workout. "
+            "Lookup by exercise_id returns native parameters, instructions and video when available."
         ),
         input_schema={
             "type": "object",
             "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["snapshot", "all", "standard", "custom"],
+                    "description": "Live catalogue scopes or the offline standard snapshot (default).",
+                },
+                "exercise_id": {"type": "string", "description": "Read the live exercise detail by exact ID."},
                 "query": {"type": "string", "description": "Exercise name substring (case-insensitive)."},
                 "limit": {"type": "integer", "description": "Max results, 1-100 (default 20)."},
                 "muscle_group": {
@@ -1253,7 +1953,124 @@ TOOLS = [
                     "description": "Optional muscle-group filter, e.g. 'glute', 'hamstring', 'chest'.",
                 },
             },
-            "required": ["query"],
+        },
+    ),
+    Tool(
+        name="tp_save_custom_exercise",
+        description=(
+            "Preview, create or update a coach-created Strength Builder exercise. "
+            "Check live standard and custom titles and aliases first. Readback is mandatory. "
+            "Supply equivalent_names from the coaching prescription to check alternate names."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "exercise_id": {"type": "string", "description": "Omit to create. Supply exact ID to update."},
+                "equivalent_names": {"type": "array", "items": {"type": "string"}},
+                "dry_run": {"type": "boolean", "default": True},
+                "fields": {
+                    "type": "object",
+                    "description": "Native title, instructions, videoUrl, primaryMuscleGroups and parameters.",
+                },
+            },
+            "required": ["fields"],
+        },
+    ),
+    Tool(
+        name="tp_batch_add_intermediate_strength",
+        description=(
+            "Add 1-8 native StructuredStrength Builder workouts (not text) "
+            "to private Intermediate 24-week TEST Training Plan 684602, "
+            "from approved canonical exercise blocks. Requires exact "
+            "expected plan count. Defaults to dry-run; POST once per "
+            "workout, with native readback; stops on provider drift."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Each {uid,week,day,title,instructions,blocks} "
+                        "with week 1-22 and day TUE/WED/THU/FRI; "
+                        "blocks use native Strength Builder exercise ids, "
+                        "sets, and parameters."
+                    ),
+                },
+                "expected_plan_count": {"type": "integer"},
+                "dry_run": {"type": "boolean", "default": True},
+            },
+            "required": ["items", "expected_plan_count"],
+        },
+    ),
+    Tool(
+        name="tp_batch_add_beginner_strength",
+        description=(
+            "Add 1-8 native StructuredStrength Builder twins to the public "
+            "First Ironman Beginner Training Plan 679801 only. Each item is "
+            "anchored to one exact approved classic Strength source workout ID. "
+            "The source classic workout is not deleted by this tool. Requires "
+            "exact expected plan count; defaults to dry-run; POST once per "
+            "workout with native membership/detail/video readback."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Each {source_workout_id,title,instructions,blocks}; "
+                        "source_workout_id must be one of the 36 approved "
+                        "Beginner classic Strength IDs."
+                    ),
+                },
+                "expected_plan_count": {"type": "integer"},
+                "dry_run": {"type": "boolean", "default": True},
+            },
+            "required": ["items", "expected_plan_count"],
+        },
+    ),
+    Tool(
+        name="tp_batch_delete_beginner_classic_strength",
+        description=(
+            "Delete 1-8 exact classic text Strength sources from public "
+            "First Ironman Beginner plan 679801 only, but only after an exact "
+            "native StructuredStrength twin exists at the same date/title. "
+            "Defaults to dry-run; provider readback after every delete."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "Each {source_workout_id,native_title,date}; source ID "
+                        "must be one of the 36 approved Beginner Strength sources."
+                    ),
+                },
+                "expected_plan_count": {"type": "integer"},
+                "dry_run": {"type": "boolean", "default": True},
+            },
+            "required": ["items", "expected_plan_count"],
+        },
+    ),
+    Tool(
+        name="tp_create_strength_plan_lab_probe",
+        description=(
+            "LAB ONLY. Dry-run checks a known native Strength Builder in "
+            "private sacrificial Training Plan 684543. When dry_run=false, "
+            "attempts one plan-scoped Goblet 1x7 create on an observed provider "
+            "route, with strict preflight and independent readback. Not for "
+            "athletes or plan 684602. Never retry an ambiguous POST."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "default": True},
+            },
         },
     ),
     Tool(
@@ -1269,6 +2086,8 @@ TOOLS = [
                 "date": {"type": "string", "description": "Planned date YYYY-MM-DD."},
                 "title": {"type": "string", "description": "Workout title, e.g. 'Upper Body'."},
                 "instructions": {"type": "string", "description": "Optional session instructions."},
+                "strength_duration_seconds": {"type": "integer", "minimum": 1},
+                "is_hidden": {"type": "boolean"},
                 "blocks": {
                     "type": "array",
                     "items": {"type": "object"},
@@ -1331,7 +2150,11 @@ TOOLS = [
         name="tp_update_strength_workout",
         description=(
             "Update an existing strength workout in place: replace or append blocks, "
-            "retitle, or mark it complete. Preserves everything else, including "
+            "retitle, change planned duration, set calendar visibility, or mark it complete. "
+            "Move a future calendar workout in place with move_to_date (YYYY-MM-DD). "
+            "Use plan_id with move_to_week and move_to_weekday for relative moves in a private Training Plan. "
+            "Use dry_run=true to preview a move. Use IDs or a date range for a visibility batch. "
+            "Preserves other data, including "
             "Garmin-derived TSS and the attached FIT file — so this is the correct "
             "way to fill in a device-synced workout that arrived with no structure. "
             "Never delete-and-recreate for that: exercise detail is rebuildable, "
@@ -1341,6 +2164,17 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "workout_id": {"type": "string", "description": "Strength workout ID."},
+                "strength_duration_seconds": {"type": "integer", "minimum": 1,
+                                             "description": "Recalculated planned duration in seconds."},
+                "is_hidden": {"type": "boolean", "description": "Hide or show native athlete workouts."},
+                "workout_ids": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                "items": {"type": "string"}, "description": "Native IDs for a visibility batch."},
+                "start_date": {"type": "string", "description": "Inclusive start for calendar visibility."},
+                "end_date": {"type": "string", "description": "Inclusive end for calendar visibility."},
+                "plan_id": {"type": "integer", "minimum": 1, "description": "Owned private Training Plan."},
+                "move_to_date": {"type": "string", "description": "New athlete date in YYYY-MM-DD."},
+                "move_to_week": {"type": "integer", "minimum": 1, "description": "New relative plan week."},
+                "move_to_weekday": {"type": "integer", "minimum": 0, "maximum": 6, "description": "Monday=0."},
                 "blocks": {
                     "type": "array",
                     "items": {"type": "object"},
@@ -1348,6 +2182,22 @@ TOOLS = [
                         "Blocks in the same shape as tp_create_strength_workout. "
                         "Omit to leave the existing structure untouched."
                     ),
+                },
+                "prescription_edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "block_id": {"type": "string"},
+                            "prescription_id": {"type": "string"},
+                            "set_id": {"type": "string"},
+                            "parameter": {"type": "string"},
+                            "value": {"type": ["string", "number"]},
+                        },
+                        "required": ["block_id", "prescription_id", "set_id", "parameter", "value"],
+                    },
+                    "description": "Edit existing prescribed set values in place, using native IDs.",
                 },
                 "title": {"type": "string", "description": "Optional new title."},
                 "instructions": {"type": "string", "description": "Optional new instructions."},
@@ -1369,7 +2219,11 @@ TOOLS = [
                     "description": "Report what would change without writing.",
                 },
             },
-            "required": ["workout_id"],
+            "anyOf": [
+                {"required": ["workout_id"]},
+                {"required": ["workout_ids", "is_hidden"]},
+                {"required": ["start_date", "end_date", "is_hidden"]},
+            ],
         },
     ),
     Tool(
@@ -1473,22 +2327,114 @@ TOOLS = [
             "required": ["group_id", "athlete_ids"],
         },
     ),
+    Tool(
+        name="tp_move_athletes_between_groups",
+        description=("Move athletes between native coach groups/tags using add -> readback -> remove -> readback. "
+                     "Default group is protected."),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "from_group_id": {"type": "string"},
+                "to_group_id": {"type": "string"},
+                "athlete_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
+            },
+            "required": ["from_group_id", "to_group_id", "athlete_ids"],
+        },
+    ),
 ]
+
+# A complete copy uses an explicit independently verified target ID, not the
+# process's last selected athlete. Preview and execution share one receipt.
+TOOLS.append(Tool(
+    name="tp_copy_training_plan_to_athlete",
+    description=(
+        "Copy a complete coach-owned plan into an empty athlete calendar interval, "
+        "including classic workouts, native strength, native notes and binary PDFs. "
+        "Preserves relative dates, prescribed content, order and chosen visibility. "
+        "Default execute=false previews without writes; pass its source_digest as "
+        "expected_source_digest for execution. Keep request_id unchanged for retries/resume. "
+        "Creates independent copies, never a native linked-plan application or an Unapply. "
+        "Unsupported or incomplete source data stops before copying; uncertain writes "
+        "are reconciled and never blindly repeated."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "plan_id": {"type": "integer", "minimum": 1},
+            "athlete_id": {"type": "integer", "minimum": 1,
+                           "description": "Explicit target athlete ID verified in the current coach roster."},
+            "start_date": {"type": "string", "description": "Target date for source plan day one, YYYY-MM-DD."},
+            "request_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                           "description": "Persistent operation ID; retain it across retries and resumed sessions."},
+            "visible_through": {
+                "type": ["string", "null"],
+                "description": "Last visible date, inclusive; later copies are hidden. Omit for all visible.",
+            },
+            "expected_source_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$",
+                                       "description": "Source digest from the preview; required when execute=true."},
+            "execute": {"type": "boolean", "default": False},
+        },
+        "required": ["plan_id", "athlete_id", "start_date", "request_id"],
+        "additionalProperties": False,
+    },
+))
+
+TOOLS.append(Tool(
+    name="tp_revise_transferred_classic_workouts",
+    description=(
+        "Preview or apply revised plan prescriptions to selected classic structured workouts already copied "
+        "into an athlete calendar. Requires the original verified transfer receipt and exact source workout IDs. "
+        "Keeps calendar IDs, local edits, date, visibility and attachments. Completed, locked or untraceable "
+        "copies are skipped. Execute only with the preview digest. No copies, moves or deletions."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "plan_id": {"type": "integer", "minimum": 1},
+            "expected_plan_title": {"type": "string", "minLength": 1},
+            "athlete_id": {"type": "integer", "minimum": 1},
+            "transfer_request_id": {"type": "string", "minLength": 1, "maxLength": 200,
+                                    "description": "Original completed plan transfer's request_id."},
+            "source_workout_ids": {"type": "array", "minItems": 1, "maxItems": 25, "uniqueItems": True,
+                                   "items": {"type": "integer", "minimum": 1}},
+            "execute": {"type": "boolean", "default": False},
+            "expected_preview_digest": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        },
+        "required": ["plan_id", "expected_plan_title", "athlete_id", "transfer_request_id", "source_workout_ids"],
+        "additionalProperties": False,
+    },
+))
 
 # ---------------------------------------------------------------------------
 # Coach account support: inject 'athlete' parameter into all applicable tools
 # ---------------------------------------------------------------------------
 _ATHLETE_EXEMPT_TOOLS = {
     "tp_auth_status", "tp_refresh_auth", "tp_validate_structure",
+    "tp_get_ironman_publisher_status",
     "tp_list_athletes", "tp_get_workout_types",
+    "tp_publish_public_asset",
+    "tp_attach_native_note_pdf",
+    "tp_copy_training_plan_to_athlete",
+    "tp_revise_training_plan_library_workouts",
+    "tp_revise_transferred_classic_workouts",
     # Coach-scoped — enumerates methods under the caller's own user, not an athlete.
     "tp_get_zone_methods",
-    # Offline exercise-library search — not athlete-scoped.
-    "tp_search_exercises",
+    # Strength exercise catalogue is scoped to the authenticated account.
+    "tp_search_exercises", "tp_save_custom_exercise",
+    # Hard-locked pilot, not athlete-scoped and never accepts override.
+    "tp_create_strength_plan_lab_probe",
+    "tp_batch_add_intermediate_strength",
+    "tp_batch_add_beginner_strength",
+    "tp_batch_delete_beginner_classic_strength",
+    "tp_sync_intermediate_native_notes",
     # Coach-scoped (groups belong to the coach, not a targeted athlete).
     "tp_list_groups", "tp_list_athletes_in_group",
     "tp_create_group", "tp_rename_group", "tp_delete_group",
     "tp_add_athletes_to_group", "tp_remove_athletes_from_group",
+    "tp_list_plan_folders", "tp_copy_training_plan", "tp_create_plan_folder",
+    "tp_delete_training_plan", "tp_rename_plan_folder",
+    "tp_move_training_plans", "tp_rename_training_plan",
+    "tp_rename_library", "tp_copy_library_items", "tp_move_library_items", "tp_delete_library_items",
 }
 
 _ATHLETE_PARAM = {
@@ -1512,45 +2458,91 @@ for _tool in TOOLS:
 # ---------------------------------------------------------------------------
 
 _READ_ONLY_PREFIXES = ("tp_get_", "tp_list_", "tp_download_", "tp_search_", "tp_validate_", "tp_analyze_")
-_READ_ONLY_EXTRA = {"tp_auth_status"}
+_READ_ONLY_EXTRA = {"tp_auth_status", "tp_find_threshold_tests", "tp_propose_test_threshold"}
 
-# Irrecoverable data removal. Everything else that writes is recoverable by a
-# follow-up call (update/re-add), so destructiveHint stays False there.
+# DestructiveHint covers deletion AND modification that overwrites existing
+# user data; the former may be irreversible, and the latter may lose an old
+# value even when a user can enter another value later. TrainingPeaks confines
+# these writes to the account selected by the authenticated session; the
+# Publishing Gate additionally restricts real-athlete mutations.
 _DESTRUCTIVE_TOOLS = {
+    "tp_batch_delete_beginner_classic_strength",
     "tp_delete_availability",
     "tp_delete_equipment",
     "tp_delete_event",
     "tp_delete_group",
     "tp_delete_library",
+    "tp_delete_library_items",
+    "tp_move_library_items",
+    "tp_rename_library",
     "tp_delete_note",
+    "tp_delete_training_plan",
+    "tp_delete_training_plan_other",
     "tp_delete_strength_workout",
     "tp_delete_workout",
     "tp_delete_workout_file",
     "tp_remove_athletes_from_group",
+    "tp_rename_group",
+    "tp_revise_training_plan_library_workouts",
+    "tp_revise_transferred_classic_workouts",
+    "tp_set_workout_note",
+    "tp_update_equipment",
+    "tp_update_event",
+    "tp_update_ftp",
+    "tp_update_hr_zones",
+    "tp_update_library_item",
+    "tp_update_note",
+    "tp_update_nutrition",
+    "tp_update_speed_zones",
+    "tp_restore_zone_set",
+    "tp_manage_zone_set",
+    "tp_update_strength_workout",
+    "tp_update_workout",
 }
 
 # Writes that append or create: repeating the call duplicates data. Updates,
 # sets, deletes and membership changes converge on the same state and are
 # therefore idempotent.
 _NON_IDEMPOTENT_WRITES = {
+    "tp_ironman_operator",
     "tp_add_note_comment",
     "tp_add_workout_comment",
+    "tp_add_training_plan_library_workout",
+    "tp_batch_add_training_plan_library_workouts",
+    "tp_add_training_plan_note",
+    "tp_attach_native_note_pdf",
     "tp_apply_training_plan",
+    "tp_create_training_plan",
     "tp_copy_workout",
+    "tp_copy_training_plan",
+    "tp_copy_library_items",
     "tp_create_availability",
     "tp_create_equipment",
     "tp_create_event",
     "tp_create_group",
     "tp_create_library",
     "tp_create_library_item",
+    "tp_sync_intermediate_native_notes",
     "tp_create_note",
+    "tp_batch_add_intermediate_strength",
+    "tp_batch_add_beginner_strength",
+    "tp_create_strength_plan_lab_probe",
     "tp_create_strength_workout",
+    "tp_save_custom_exercise",
     "tp_create_workout",
     "tp_create_zones",
     "tp_log_metrics",
     "tp_schedule_library_workout",
     "tp_upload_workout_file",
 }
+
+# The current tools access a bounded authenticated TrainingPeaks account,
+# including its private athlete roster, libraries, calendar and settings.
+# No tool accepts an arbitrary remote host, web URL or external recipient as
+# an action destination. Per OpenAI's MCP annotation guidance, this is a
+# closed-world workspace even though the API is hosted outside the Mac.
+# For a future open-ended/web/public publishing tool, add it explicitly here.
+_OPEN_WORLD_TOOLS: set[str] = {"tp_publish_public_asset"}
 
 _TITLE_ACRONYMS = {"atp": "ATP", "ftp": "FTP", "hr": "HR", "prs": "PRs"}
 _TITLE_OVERRIDES = {
@@ -1572,7 +2564,7 @@ for _tool in TOOLS:
         read_only_hint=_read_only,
         destructive_hint=_tool.name in _DESTRUCTIVE_TOOLS,
         idempotent_hint=_tool.name not in _NON_IDEMPOTENT_WRITES,
-        open_world_hint=True,  # every tool talks to the external TrainingPeaks API
+        open_world_hint=_tool.name in _OPEN_WORLD_TOOLS,
     )
 
 
@@ -1634,6 +2626,14 @@ async def _h_remove_athletes_from_group(args):
         group_id=args["group_id"], athlete_ids=args["athlete_ids"]
     )
 
+@_handler("tp_move_athletes_between_groups")
+async def _h_move_athletes_between_groups(args):
+    return await tp_move_athletes_between_groups(
+        from_group_id=args["from_group_id"],
+        to_group_id=args["to_group_id"],
+        athlete_ids=args["athlete_ids"],
+    )
+
 @_handler("tp_refresh_auth")
 async def _h_refresh_auth(args): return await tp_refresh_auth(browser=args.get("browser", "auto"))
 
@@ -1663,6 +2663,18 @@ async def _h_create_workout(args):
 
 @_handler("tp_update_workout")
 async def _h_update_workout(args):
+    selectors = {"workout_ids", "start_date", "end_date"}
+    if selectors & args.keys():
+        if args.keys() - (selectors | {"is_hidden", "dry_run", "expected_preview_digest"}):
+            return {"isError": True, "error_code": "VALIDATION_ERROR",
+                    "message": "Batch selectors support classic workout visibility only."}
+        return await set_classic_visibility(
+            args.get("is_hidden"), args.get("workout_ids"), args.get("start_date"), args.get("end_date"),
+            args.get("dry_run", True), args.get("expected_preview_digest"),
+        )
+    if "workout_id" not in args or {"dry_run", "expected_preview_digest"} & args.keys():
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Supply a workout ID, or batch visibility selectors."}
     return await tp_update_workout(
         workout_id=args["workout_id"], sport=args.get("sport"),
         subtype_id=args.get("subtype_id"), title=args.get("title"),
@@ -1682,8 +2694,9 @@ async def _h_delete_workout(args): return await tp_delete_workout(workout_id=arg
 @_handler("tp_copy_workout")
 async def _h_copy_workout(args):
     return await tp_copy_workout(
-        workout_id=args["workout_id"], target_date=args["target_date"],
-        title=args.get("title"),
+        workout_id=args["workout_id"], target_date=args.get("target_date"),
+        title=args.get("title"), library_id=args.get("library_id"),
+        source_plan_id=args.get("source_plan_id"), dry_run=args.get("dry_run", False),
     )
 
 @_handler("tp_reorder_workouts")
@@ -1731,6 +2744,17 @@ async def _h_download_workout_file(args):
         output_path=args.get("output_path"),
     )
 
+@_handler("tp_get_workout_fit_data")
+async def _h_get_workout_fit_data(args):
+    return await tp_get_workout_fit_data(
+        workout_id=args["workout_id"],
+        file_id=args.get("file_id"),
+        sample_seconds=args.get("sample_seconds", 10),
+        start_seconds=args.get("start_seconds", 0.0),
+        end_seconds=args.get("end_seconds"),
+        max_records=args.get("max_records", 1800),
+    )
+
 @_handler("tp_delete_workout_file")
 async def _h_delete_workout_file(args):
     return await tp_delete_workout_file(
@@ -1750,20 +2774,57 @@ async def _h_get_peaks(args):
     return await tp_get_peaks(sport=args["sport"], pr_type=args["pr_type"], days=args.get("days", 3650))
 
 @_handler("tp_analyze_workout")
-async def _h_analyze(args): return await tp_analyze_workout(workout_id=args["workout_id"])
+async def _h_analyze(args):
+    return await tp_analyze_workout(
+        workout_id=args["workout_id"],
+        sample_seconds=args.get("sample_seconds", 30),
+        max_time_series_points=args.get("max_time_series_points", 2000),
+    )
 
 # --- Structured strength / gym ---
 @_handler("tp_search_exercises")
 async def _h_search_exercises(args):
     return await tp_search_exercises(
         query=args.get("query", ""), limit=args.get("limit", 20),
-        muscle_group=args.get("muscle_group"))
+        muscle_group=args.get("muscle_group"), scope=args.get("scope", "snapshot"),
+        exercise_id=args.get("exercise_id"))
+
+@_handler("tp_save_custom_exercise")
+async def _h_save_custom_exercise(args):
+    return await tp_save_custom_exercise(
+        fields=args["fields"], exercise_id=args.get("exercise_id"),
+        equivalent_names=args.get("equivalent_names"), dry_run=args.get("dry_run", True),
+    )
+
+
+@_handler("tp_batch_add_intermediate_strength")
+async def _h_batch_add_intermediate_strength(args):
+    return await tp_batch_add_intermediate_strength(
+        items=args["items"], expected_plan_count=args["expected_plan_count"],
+        dry_run=args.get("dry_run", True))
+
+@_handler("tp_batch_add_beginner_strength")
+async def _h_batch_add_beginner_strength(args):
+    return await tp_batch_add_beginner_strength(
+        items=args["items"], expected_plan_count=args["expected_plan_count"],
+        dry_run=args.get("dry_run", True))
+
+@_handler("tp_batch_delete_beginner_classic_strength")
+async def _h_batch_delete_beginner_classic_strength(args):
+    return await tp_batch_delete_beginner_classic_strength(
+        items=args["items"], expected_plan_count=args["expected_plan_count"],
+        dry_run=args.get("dry_run", True))
+
+@_handler("tp_create_strength_plan_lab_probe")
+async def _h_create_strength_plan_lab_probe(args):
+    return await tp_create_strength_plan_lab_probe(dry_run=args.get("dry_run", True))
 
 @_handler("tp_create_strength_workout")
 async def _h_create_strength(args):
     return await tp_create_strength_workout(
         date=args["date"], title=args["title"],
-        blocks=args.get("blocks") or [], instructions=args.get("instructions"))
+        blocks=args.get("blocks") or [], instructions=args.get("instructions"),
+        strength_duration_seconds=args.get("strength_duration_seconds"), is_hidden=args.get("is_hidden"))
 
 @_handler("tp_get_strength_summary")
 async def _h_get_strength_summary(args):
@@ -1781,15 +2842,32 @@ async def _h_get_strength_workout(args):
 @_handler("tp_update_strength_workout")
 async def _h_update_strength(args):
     return await tp_update_strength_workout(
-        workout_id=args["workout_id"], blocks=args.get("blocks"),
+        workout_id=args.get("workout_id"), blocks=args.get("blocks"),
         title=args.get("title"), instructions=args.get("instructions"),
         mode=args.get("mode", "replace"),
         mark_complete=bool(args.get("mark_complete", False)),
-        dry_run=bool(args.get("dry_run", False)))
+        dry_run=args.get("dry_run", args.get("workout_id") is None),
+        prescription_edits=args.get("prescription_edits"),
+        strength_duration_seconds=args.get("strength_duration_seconds"), is_hidden=args.get("is_hidden"),
+        workout_ids=args.get("workout_ids"), start_date=args.get("start_date"), end_date=args.get("end_date"),
+        plan_id=args.get("plan_id"), move_to_date=args.get("move_to_date"),
+        move_to_week=args.get("move_to_week"), move_to_weekday=args.get("move_to_weekday"))
 
 @_handler("tp_delete_strength_workout")
 async def _h_delete_strength(args):
     return await tp_delete_strength_workout(workout_id=args["workout_id"])
+
+@_handler("tp_get_coaching_radar")
+async def _h_get_coaching_radar(args):
+    return await tp_get_coaching_radar(athlete_id=args["athlete_id"])
+
+@_handler("tp_publish_public_asset")
+async def _h_publish_public_asset(args):
+    return await tp_publish_public_asset(
+        source_url=args["source_url"],
+        object_key=args["object_key"],
+        content_type=args.get("content_type", "image/png"),
+    )
 
 # --- Fitness & Summary ---
 @_handler("tp_get_fitness")
@@ -1805,18 +2883,131 @@ async def _h_weekly_summary(args): return await tp_get_weekly_summary(week_of=ar
 @_handler("tp_get_atp")
 async def _h_get_atp(args): return await tp_get_atp(start_date=args["start_date"], end_date=args["end_date"])
 
+@_handler("tp_create_training_plan")
+async def _h_create_training_plan(args):
+    return await tp_create_training_plan(
+        title=args["title"], start_date=args["start_date"],
+        week_count=args.get("week_count", 1),
+        description=args.get("description"),
+    )
+
+@_handler("tp_add_training_plan_library_workout")
+async def _h_add_training_plan_library_workout(args):
+    return await tp_add_training_plan_library_workout(
+        plan_id=args["plan_id"], library_id=args["library_id"],
+        item_id=args["item_id"], workout_date=args["workout_date"],
+    )
+
+@_handler("tp_batch_add_training_plan_library_workouts")
+async def _h_batch_add_training_plan_library_workouts(args):
+    return await tp_batch_add_training_plan_library_workouts(
+        plan_id=args["plan_id"], items=args["items"],
+        dry_run=args.get("dry_run", True),
+        expected_plan_title=args.get("expected_plan_title"),
+        expected_preview_digest=args.get("expected_preview_digest"),
+    )
+
+@_handler("tp_add_training_plan_note")
+async def _h_add_training_plan_note(args):
+    return await tp_add_training_plan_note(
+        plan_id=args["plan_id"], note_date=args["note_date"],
+        title=args["title"], description=args["description"],
+    )
+
+@_handler("tp_attach_native_note_pdf")
+async def _h_attach_native_note_pdf(args):
+    return await tp_attach_native_note_pdf(
+        target_type=args["target_type"], target_id=args["target_id"],
+        note_id=args["note_id"], file_name=args["file_name"],
+        source_url=args["source_url"], expected_sha256=args["expected_sha256"],
+        expected_size_bytes=args["expected_size_bytes"],
+        expected_note_title=args.get("expected_note_title"),
+        expected_note_date=args.get("expected_note_date"),
+    )
+
+@_handler("tp_delete_training_plan_other")
+async def _h_delete_training_plan_other(args):
+    return await tp_delete_training_plan_other(
+        plan_id=args["plan_id"], expected_title=args["expected_title"],
+        dry_run=args.get("dry_run", True),
+    )
+
+@_handler("tp_list_plan_folders")
+async def _h_list_plan_folders(args):
+    return await tp_list_plan_folders(include_plans=args.get("include_plans", True))
+
+@_handler("tp_copy_training_plan")
+async def _h_copy_training_plan(args):
+    return await tp_copy_training_plan(plan_id=args["plan_id"], title=args["title"])
+
+@_handler("tp_delete_training_plan")
+async def _h_delete_training_plan(args):
+    return await tp_delete_training_plan(
+        plan_id=args["plan_id"], expected_title=args["expected_title"])
+
+@_handler("tp_create_plan_folder")
+async def _h_create_plan_folder(args):
+    return await tp_create_plan_folder(name=args["name"])
+
+@_handler("tp_rename_plan_folder")
+async def _h_rename_plan_folder(args):
+    return await tp_rename_plan_folder(folder_id=args["folder_id"], name=args["name"])
+
+@_handler("tp_move_training_plans")
+async def _h_move_training_plans(args):
+    return await tp_move_training_plans(
+        plan_ids=args["plan_ids"], to_folder_id=args["to_folder_id"])
+
+@_handler("tp_rename_training_plan")
+async def _h_rename_training_plan(args):
+    return await tp_rename_training_plan(plan_id=args["plan_id"], title=args["title"])
+
 @_handler("tp_list_training_plans")
 async def _h_list_training_plans(args): return await tp_list_training_plans()
 
 @_handler("tp_get_training_plan")
 async def _h_get_training_plan(args): return await tp_get_training_plan(plan_id=args["plan_id"])
 
+@_handler("tp_get_training_plan_notes")
+async def _h_get_training_plan_notes(args):
+    return await tp_get_training_plan_notes(plan_id=args["plan_id"])
+
+@_handler("tp_revise_training_plan_library_workouts")
+async def _h_revise_training_plan_library_workouts(args):
+    return await tp_revise_training_plan_library_workouts(
+        plan_id=args["plan_id"], expected_plan_title=args["expected_plan_title"],
+        items=args["items"], dry_run=args.get("dry_run", True),
+        expected_preview_digest=args.get("expected_preview_digest"),
+    )
+
+
 @_handler("tp_get_training_plan_workouts")
-async def _h_get_training_plan_workouts(args): return await tp_get_training_plan_workouts(plan_id=args["plan_id"])
+async def _h_get_training_plan_workouts(args):
+    return await tp_get_training_plan_workouts(
+        plan_id=args["plan_id"], include_native_strength=args.get("include_native_strength", False),
+    )
 
 @_handler("tp_apply_training_plan")
 async def _h_apply_training_plan(args):
     return await tp_apply_training_plan(plan_id=args["plan_id"], start_date=args["start_date"])
+
+@_handler("tp_copy_training_plan_to_athlete")
+async def _h_copy_training_plan_to_athlete(args):
+    return await tp_copy_training_plan_to_athlete(
+        plan_id=args["plan_id"], athlete_id=args["athlete_id"],
+        start_date=args["start_date"], request_id=args["request_id"],
+        visible_through=args.get("visible_through"),
+        expected_source_digest=args.get("expected_source_digest"),
+        execute=args.get("execute", False),
+    )
+
+@_handler("tp_revise_transferred_classic_workouts")
+async def _h_revise_transferred_classic_workouts(args):
+    return await tp_revise_transferred_classic_workouts(
+        plan_id=args["plan_id"], expected_plan_title=args["expected_plan_title"], athlete_id=args["athlete_id"],
+        transfer_request_id=args["transfer_request_id"], source_workout_ids=args["source_workout_ids"],
+        execute=args.get("execute", False), expected_preview_digest=args.get("expected_preview_digest"),
+    )
 
 # --- Athlete Settings ---
 @_handler("tp_get_athlete_settings")
@@ -1838,6 +3029,37 @@ async def _h_update_speed(args):
     return await tp_update_speed_zones(
         run_threshold_pace=args.get("run_threshold_pace"),
         swim_threshold_pace=args.get("swim_threshold_pace"),
+    )
+
+@_handler("tp_manage_zone_set")
+async def _h_manage_zone_set(args):
+    return await tp_manage_zone_set(**{k: v for k, v in args.items() if k != "athlete"})
+
+@_handler("tp_get_zone_snapshot")
+async def _h_get_zone_snapshot(args):
+    return await tp_get_zone_snapshot(args["expected_athlete_id"], args["snapshot_id"])
+
+@_handler("tp_find_threshold_tests")
+async def _h_find_threshold_tests(args):
+    return await tp_find_threshold_tests(
+        args["expected_athlete_id"], args["start_date"], args["end_date"],
+    )
+
+@_handler("tp_propose_test_threshold")
+async def _h_propose_test_threshold(args):
+    return await tp_propose_test_threshold(
+        args["expected_athlete_id"], args["workout_id"], args["protocol"],
+        args["lap_groups"], args.get("file_id"),
+    )
+
+@_handler("tp_restore_zone_set")
+async def _h_restore_zone_set(args):
+    return await tp_restore_zone_set(
+        metric=args["metric"], workout_type_id=args["workout_type_id"],
+        expected_athlete_id=args["expected_athlete_id"],
+        expected_current=args["expected_current"], restore_snapshot=args["restore_snapshot"],
+        dry_run=args.get("dry_run", True),
+        expected_preview_digest=args.get("expected_preview_digest"),
     )
 
 @_handler("tp_create_zones")
@@ -1993,7 +3215,35 @@ async def _h_zone_methods(args): return await tp_get_zone_methods(metric=args.ge
 async def _h_get_libs(args): return await tp_get_libraries()
 
 @_handler("tp_get_library_items")
-async def _h_get_lib_items(args): return await tp_get_library_items(library_id=args["library_id"])
+async def _h_get_lib_items(args):
+    return await tp_get_library_items(
+        library_id=args["library_id"], native_strength=args.get("native_strength", False),
+        full_details=args.get("full_details", False), offset=args.get("offset", 0),
+        limit=args.get("limit"),
+    )
+
+@_handler("tp_get_ironman_publisher_status")
+async def _h_ironman_publisher_status(args):
+    return await tp_get_ironman_publisher_status()
+
+
+@_handler("tp_ironman_operator")
+async def _h_ironman_operator(args):
+    return await tp_ironman_operator(
+        job=args["job"],
+        revision=args["revision"],
+        operation=args.get("operation", "preview"),
+        ack_scope=args.get("ack_scope"),
+        target_plan_id=args.get("target_plan_id"),
+    )
+
+@_handler("tp_sync_intermediate_native_notes")
+async def _h_sync_native_notes(args):
+    return await tp_sync_intermediate_native_notes(
+        mode=args.get("mode", "preview"),
+        ack_library_id=args.get("ack_library_id"),
+        max_items=args.get("max_items", 35),
+    )
 
 @_handler("tp_get_library_item")
 async def _h_get_lib_item(args):
@@ -2002,6 +3252,33 @@ async def _h_get_lib_item(args):
 @_handler("tp_create_library")
 async def _h_create_lib(args): return await tp_create_library(name=args["name"])
 
+@_handler("tp_rename_library")
+async def _h_rename_library(args):
+    return await tp_rename_library(library_id=args["library_id"], name=args["name"])
+
+@_handler("tp_copy_library_items")
+async def _h_copy_library_items(args):
+    return await tp_copy_library_items(
+        source_library_id=args["source_library_id"],
+        to_library_id=args["to_library_id"],
+        item_ids=args["item_ids"],
+    )
+
+@_handler("tp_move_library_items")
+async def _h_move_library_items(args):
+    return await tp_move_library_items(
+        source_library_id=args["source_library_id"],
+        to_library_id=args["to_library_id"],
+        item_ids=args["item_ids"],
+    )
+
+@_handler("tp_delete_library_items")
+async def _h_delete_library_items(args):
+    return await tp_delete_library_items(
+        library_id=args["library_id"],
+        item_ids=args["item_ids"],
+    )
+
 @_handler("tp_delete_library")
 async def _h_delete_lib(args): return await tp_delete_library(library_id=args["library_id"])
 
@@ -2009,10 +3286,12 @@ async def _h_delete_lib(args): return await tp_delete_library(library_id=args["l
 async def _h_create_lib_item(args):
     return await tp_create_library_item(
         library_id=args["library_id"], name=args["name"],
-        sport_family_id=args["sport_family_id"], sport_type_id=args["sport_type_id"],
+        sport_family_id=args.get("sport_family_id"), sport_type_id=args.get("sport_type_id"),
         duration_hours=args.get("duration_hours"), tss=args.get("tss"),
         description=args.get("description"), structure=args.get("structure"),
-        distance_meters=args.get("distance_meters"),
+        distance_meters=args.get("distance_meters"), strength_blocks=args.get("strength_blocks"),
+        strength_duration_seconds=args.get("strength_duration_seconds"),
+        seed_library_id=args.get("seed_library_id"), seed_item_id=args.get("seed_item_id"), dry_run=args.get("dry_run"),
     )
 
 @_handler("tp_update_library_item")
@@ -2024,14 +3303,19 @@ async def _h_update_lib_item(args):
         structure=args.get("structure"),
         workout_type_id=args.get("workout_type_id"),
         workout_sub_type_id=args.get("workout_sub_type_id"),
-        distance_meters=args.get("distance_meters"),
+        distance_meters=args.get("distance_meters"), strength_duration_seconds=args.get("strength_duration_seconds"),
+        strength_blocks=args.get("strength_blocks"), prescription_edits=args.get("prescription_edits"),
+        dry_run=args.get("dry_run", False),
+        clear_planned_duration=args.get("clear_planned_duration", False),
     )
 
 @_handler("tp_schedule_library_workout")
 async def _h_schedule_lib(args):
     return await tp_schedule_library_workout(
-        library_id=args["library_id"], item_id=args["item_id"], date=args["date"],
-        athletes=args.get("athletes"),
+        library_id=args["library_id"], item_id=args["item_id"], date=args.get("date", ""),
+        athletes=args.get("athletes"), native_strength=args.get("native_strength", False),
+        dry_run=args.get("dry_run", False), plan_id=args.get("plan_id"),
+        week=args.get("week"), weekday=args.get("weekday"),
     )
 
 
@@ -2157,12 +3441,22 @@ async def run_server_async() -> None:
     if os.environ.get("TP_MCP_SKIP_STARTUP_VALIDATION") != "1":
         await _validate_auth_on_startup()
 
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            server.create_initialization_options(),
-        )
+    private_bridge = None
+    try:
+        private_bridge = maybe_start_private_bridge()
+        if private_bridge is not None:
+            host, port = private_bridge.server.server_address
+            logger.info("IRONMAN private read-only bridge listening on %s:%s", host, port)
+
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(
+                read_stream,
+                write_stream,
+                server.create_initialization_options(),
+            )
+    finally:
+        if private_bridge is not None:
+            private_bridge.close()
 
 
 def run_server() -> int:
