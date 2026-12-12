@@ -1410,6 +1410,62 @@ def _valid_native_rename_timestamp(before: Any, after: Any) -> bool:
         return False
 
 
+_NATIVE_COPY_GENERATED_IDS = re.compile(
+    r"workout\.blocks\[\d+\](?:\.prescriptions\[\d+\]"
+    r"(?:\.parameters\[\d+\]|\.sets\[\d+\](?:\.parameterValues\[\d+\])?)?)?\.id"
+)
+
+
+def _native_positive_id(value: Any) -> bool:
+    return (type(value) is int and value > 0
+            or isinstance(value, str) and value.isascii() and value.isdecimal() and int(value) > 0)
+
+
+def _native_copy_equivalent(
+    source: dict[str, Any], target: dict[str, Any], source_library: int, destination_library: int,
+) -> bool:
+    """Copy regenerates owned instance IDs, never the exercise catalogue IDs."""
+    if (not _undated_strength_template(source, source_library)
+            or not _undated_strength_template(target, destination_library)
+            or _native_item_id(source) == _native_item_id(target)
+            or source.get("title") != target.get("title")):
+        return False
+    expected = copy.deepcopy(source)
+    expected["id"] = target["id"]
+    expected["libraryId"] = destination_library
+    before_workout, after_workout = expected["workout"], target["workout"]
+    for field in ("id", "lastUpdatedAt"):
+        if field not in before_workout or field not in after_workout:
+            return False
+        if field == "id":
+            if (not _native_positive_id(before_workout[field]) or not _native_positive_id(after_workout[field])
+                    or str(before_workout[field]) == str(after_workout[field])):
+                return False
+        elif before_workout[field] != after_workout[field] and not _valid_native_rename_timestamp(
+                before_workout[field], after_workout[field]):
+            return False
+        before_workout[field] = after_workout[field]
+
+    # Verify every remaining provider field, except explicitly observed
+    # instance identity paths. Resolve both IDs and require valid identifiers.
+    def verify(left: Any, right: Any, path: str) -> bool:
+        if _NATIVE_COPY_GENERATED_IDS.fullmatch(path):
+            return _native_positive_id(left) and _native_positive_id(right)
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            return left.keys() == right.keys() and all(
+                verify(left[key], right[key], f"{path}.{key}" if path else key) for key in left
+            )
+        if isinstance(left, list):
+            return len(left) == len(right) and all(
+                verify(a, b, f"{path}[{i}]") for i, (a, b) in enumerate(zip(left, right, strict=True))
+            )
+        return left == right
+
+    return verify(expected, target, "")
+
+
 async def rename_native_strength_library_item(
     client: TPClient,
     library_id: int,
@@ -1847,12 +1903,7 @@ async def tp_copy_library_items(
                             f"Native copy of item {iid} was not uniquely verified; do not retry blindly.",
                         )
                     copied = matches[0]
-                    source_sem = _native_semantic(source)
-                    copied_sem = _native_semantic(copied)
-                    for key in ("id", "title"):
-                        source_sem.pop(key, None)
-                        copied_sem.pop(key, None)
-                    if copied_sem != source_sem:
+                    if not _native_copy_equivalent(source, copied, source_id, destination_id):
                         return _error("PROVIDER_DRIFT", f"Native StructuredStrength copy of item {iid} changed prescribed structure.")
                     results.append({
                         "source_item_id": iid,
