@@ -728,6 +728,7 @@ async def tp_update_library_item(
     strength_blocks: list[dict[str, Any]] | None = None,
     prescription_edits: list[dict[str, Any]] | None = None,
     dry_run: bool = False,
+    clear_planned_duration: bool = False,
 ) -> dict[str, Any]:
     """Edit a classic or native Strength template in place.
 
@@ -743,10 +744,22 @@ async def tp_update_library_item(
             Use to set the sport on templates that were saved without one.
         workout_sub_type_id: Optional workout subtype id (e.g. 6=Indoor Bike).
         distance_meters: Optional planned distance in meters (non-negative).
+        clear_planned_duration: Explicitly clear the planned time of a native measured-distance
+            classic workout. This isolated operation supports dry-run and preserves the Builder.
 
     Returns:
         Dict with confirmation or error.
     """
+    if type(clear_planned_duration) is not bool:
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "clear_planned_duration must be a boolean."}
+    if clear_planned_duration and any(value is not None for value in (
+        name, duration_hours, tss, description, structure, workout_type_id, workout_sub_type_id,
+        distance_meters, strength_duration_seconds, strength_blocks, prescription_edits,
+    )):
+        return {"isError": True, "error_code": "VALIDATION_ERROR",
+                "message": "Clear planned duration as an isolated edit."}
+
     try:
         lib_validated = WorkoutIdInput(workout_id=library_id)
         item_validated = WorkoutIdInput(workout_id=item_id)
@@ -788,6 +801,9 @@ async def tp_update_library_item(
                 break
 
         if existing is None:
+            if clear_planned_duration:
+                return {"isError": True, "error_code": "MEASURED_DISTANCE_REQUIRED",
+                        "message": "A classic measured-distance template is required."}
             # Only a successful classic read can route to native Strength.
             # Do not retry denied/failed classic operations on another backend.
             if not isinstance(get_response.data, list):
@@ -809,11 +825,44 @@ async def tp_update_library_item(
                 **native_args,
             )
 
-        if dry_run or any(value is not None for value in (
+        if (dry_run and not clear_planned_duration) or any(value is not None for value in (
             strength_duration_seconds, strength_blocks, prescription_edits,
         )):
             return {"isError": True, "error_code": "UNSUPPORTED_CLASSIC_UPDATE",
                     "message": "Native strength fields and native preview require a Strength Builder template."}
+        if clear_planned_duration:
+            from tp_mcp.tools.organization import _owned_library, _read_library_inventory
+            from tp_mcp.tools.plan_library_batch import _structure, _valid_planned_extent
+
+            user = await client._get_user_data()
+            owner = user.get("personId") if isinstance(user, dict) else None
+            if type(owner) is not int or owner <= 0:
+                return {"isError": True, "error_code": "AUTH_INVALID",
+                        "message": "Could not confirm the library owner."}
+            inventory, err = await _read_library_inventory(client)
+            if err:
+                return err
+            if not _owned_library(inventory or [], lib_validated.workout_id, owner):
+                return {"isError": True, "error_code": "FORBIDDEN_OR_NOT_FOUND",
+                        "message": "An owned non-default library is required."}
+            if (existing.get("exerciseLibraryId") != lib_validated.workout_id
+                    or not _valid_planned_extent(
+                        existing.get("workoutTypeId"), _structure(existing.get("structure")),
+                        None, existing.get("distancePlanned"),
+                    )
+                    or existing.get("velocityPlanned") is not None):
+                return {"isError": True, "error_code": "MEASURED_DISTANCE_REQUIRED",
+                        "message": "A complete measured-distance Builder with no fixed planned speed is required."}
+            if dry_run:
+                return {"success": True, "dry_run": True, "provider_writes": 0,
+                        "library_id": lib_validated.workout_id, "item_id": item_validated.workout_id,
+                        "current_duration_hours": existing.get("totalTimePlanned"),
+                        "planned_duration_hours": None, "distance_meters": existing.get("distancePlanned")}
+            if "totalTimePlanned" in existing and existing["totalTimePlanned"] is None:
+                return {"success": True, "already_current": True, "readback_verified": True,
+                        "library_id": lib_validated.workout_id, "item_id": item_validated.workout_id}
+            existing["totalTimePlanned"] = None
+
         # Merge updates
         if distance_meters is not None:
             if not isinstance(distance_meters, (int, float)) or isinstance(distance_meters, bool) or not 0 <= distance_meters < float("inf"):
