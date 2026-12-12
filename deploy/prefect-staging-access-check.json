@@ -1,8 +1,8 @@
 {
   "operation": "prepare",
   "target": "ironman-prefect-staging",
-  "check": "pr78-approved-readback-artifact-smoke",
+  "check": "pr78-reject-unapproved-digest",
   "pull_request": 77,
   "head_sha": "331caca2158801286022884d78dc040b88b48117",
-  "target_sha256": "b5018aa88bb0b9f6116089b46a80ef07615afa8842bbed6391e60c02c2b583be"
+  "target_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
 }
