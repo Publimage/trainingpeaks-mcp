@@ -143,12 +143,23 @@ def _run_unified_request(manifest, ledger_path, *, mode, read_transport, request
     # One shared flow now accepts an operation draft from any authorized chat.
     # Control actions persist decisions only after independent authorization.
     # No control action opens a provider or executes a changeset.
-    from tp_mcp.operator_runtime import current_bindings
+    from tp_mcp.operator_runtime import ADVISORY_MODE, current_bindings, valid_advisory_manifest
     runtime = current_bindings()
     if mode == "publish":
         raise ChangeStop("PUBLISHING_NOT_YET_ENABLED_FOR_UNIFIED_FLOW")
     if runtime is not None and runtime.on_flow_start is not None:
         runtime.on_flow_start(mode, json.loads(json.dumps(manifest)))
+    if mode == ADVISORY_MODE:
+        if not valid_advisory_manifest(manifest, requested_targets):
+            raise ChangeStop("ADVISORY_INPUT_SHAPE")
+        if runtime is None or not runtime.advisory_enabled or runtime.run_advisory is None:
+            raise ChangeStop("ADVISORY_RUNTIME_NOT_CONFIGURED")
+        from scripts.ironman_jobs.ironman_advisory_operator import validate_advisory_result
+
+        result = runtime.run_advisory(manifest)
+        validate_advisory_result(manifest, result)
+        return {**result, "request_state": result["state"], "publication_enabled": False,
+                "provider_readback_verified": False}
     if mode == "execute_bound":
         fields = {"schema", "request_id", "preview_sha256", "approval_sha256",
                   "reviewed_revision", "approval_scope"}

@@ -19,14 +19,27 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from tp_mcp.bridge_tls import BridgeHTTPServer, BridgeTLSError, authenticated_peer, tls_context, validate_tls_config
+from tp_mcp.bridge_result_storage import (
+    DEFAULT_BRIDGE_CONFIG,
+    parse_result_storage,
+    result_directory,
+    store_result_pair,
+)
+from tp_mcp.bridge_tls import (
+    BridgeHTTPServer,
+    BridgeTLSError,
+    authenticated_peer,
+    private_bridge_ip,
+    tls_context,
+    validate_tls_config,
+)
 from tp_mcp.client.context import athlete_override
 from tp_mcp.swim_audit_bridge import authorize_request, build_swim_input, validate_allowlist
 from tp_mcp.tools.metrics import tp_get_metrics
 from tp_mcp.tools.workouts import tp_get_workout, tp_get_workouts
 from tp_mcp.unified_read_bridge import READ_PATH, build_private_read, validate_policy
 
-DEFAULT_CONFIG = Path("/home/ironman/.config/ironman/private_bridge.json")
+DEFAULT_CONFIG = DEFAULT_BRIDGE_CONFIG
 MAX_BODY_BYTES = 65536
 ENDURANCE_SPORTS = {"Swim", "Bike", "Run", "Brick"}
 
@@ -39,21 +52,24 @@ def _load_config(path: Path | None = None) -> dict[str, Any] | None:
     config_path = path or Path(os.environ.get("IRONMAN_PRIVATE_BRIDGE_CONFIG", str(DEFAULT_CONFIG)))
     if not config_path.exists():
         return None
-    from scripts.ironman_jobs.ironman_authorization import read_host_file
-    raw = json.loads(read_host_file(config_path, 65536))
+    from scripts.ironman_jobs.ironman_authorization import _json, read_host_file
+
+    raw = _json(read_host_file(config_path, 65536))
+    if type(raw) is not dict:
+        raise BridgeConfigError("PRIVATE_BRIDGE_CONFIG_INVALID")
     host = str(raw.get("host") or "").strip()
     port = int(raw.get("port") or 0)
     allowed_sources = {str(x).strip() for x in raw.get("allowed_sources", []) if str(x).strip()}
     allowed_athletes = {str(x).strip() for x in raw.get("allowed_athletes", []) if str(x).strip()}
     result_writer_sources = {str(x).strip() for x in raw.get("result_writer_sources", []) if str(x).strip()}
     max_window_days = int(raw.get("max_window_days") or 0)
-    if not host.startswith("10.") or not (1024 <= port <= 65535):
+    if not private_bridge_ip(host) or not (1024 <= port <= 65535):
         raise BridgeConfigError("PRIVATE_BIND_REQUIRED")
-    if not allowed_sources or not all(x.startswith("10.") for x in allowed_sources):
+    if not allowed_sources or not all(private_bridge_ip(x) for x in allowed_sources):
         raise BridgeConfigError("PRIVATE_SOURCE_ALLOWLIST_REQUIRED")
     if not allowed_athletes or not all(x.isdigit() for x in allowed_athletes):
         raise BridgeConfigError("ATHLETE_ALLOWLIST_REQUIRED")
-    if not result_writer_sources or not all(x.startswith("10.") for x in result_writer_sources):
+    if not result_writer_sources or not all(private_bridge_ip(x) for x in result_writer_sources):
         raise BridgeConfigError("RESULT_WRITER_ALLOWLIST_REQUIRED")
     if not 1 <= max_window_days <= 31:
         raise BridgeConfigError("INVALID_MAX_WINDOW_DAYS")
@@ -69,7 +85,12 @@ def _load_config(path: Path | None = None) -> dict[str, Any] | None:
         tls = validate_tls_config(raw.get("tls"), server=True)
     except BridgeTLSError as exc:
         raise BridgeConfigError(str(exc)) from exc
+    try:
+        storage = parse_result_storage(raw["result_storage"]) if "result_storage" in raw else None
+    except (OSError, ValueError, TypeError) as exc:
+        raise BridgeConfigError("RESULT_STORAGE_PROFILE_INVALID") from exc
     return {
+        "result_storage": storage,
         "tls": tls,
         "allowed_swim_templates": allowed_swim_templates,
         "allowed_unified_reads": allowed_unified_reads,
@@ -156,28 +177,21 @@ def _persist_radar_result(payload: dict[str, Any], config: dict[str, Any]) -> di
     if payload.get("schema") != "IRONMAN_COACHING_RADAR_V1":
         raise ValueError("RADAR_RESULT_SCHEMA_MISMATCH")
     athlete_id = str(payload.get("athlete_id") or "")
-    if athlete_id not in config["allowed_athletes"]:
+    if not athlete_id.isascii() or not athlete_id.isdigit() or athlete_id not in config["allowed_athletes"]:
         raise ValueError("RADAR_RESULT_ATHLETE_NOT_ALLOWED")
-    if payload.get("trainingpeaks_writes") != 0:
+    if type(payload.get("trainingpeaks_writes")) is not int or payload["trainingpeaks_writes"] != 0:
         raise ValueError("RADAR_RESULT_WRITE_GUARD_FAILED")
-    as_of = str(payload.get("as_of") or "")
-    if len(as_of) != 10:
-        raise ValueError("RADAR_RESULT_AS_OF_REQUIRED")
-    RADAR_RESULT_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(RADAR_RESULT_DIR, 0o700)
-    history = RADAR_RESULT_DIR / f"radar_{athlete_id}_{as_of}.json"
-    latest = RADAR_RESULT_DIR / f"latest_{athlete_id}.json"
-    raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    temp = history.with_suffix(".tmp")
-    temp.write_text(raw, encoding="utf-8")
-    os.chmod(temp, 0o600)
-    temp.replace(history)
-    os.chmod(history, 0o600)
-    latest_tmp = latest.with_suffix(".tmp")
-    latest_tmp.write_text(raw, encoding="utf-8")
-    os.chmod(latest_tmp, 0o600)
-    latest_tmp.replace(latest)
-    os.chmod(latest, 0o600)
+    from datetime import date
+
+    as_of = payload.get("as_of")
+    try:
+        if type(as_of) is not str or date.fromisoformat(as_of).isoformat() != as_of:
+            raise ValueError
+    except ValueError:
+        raise ValueError("RADAR_RESULT_AS_OF_REQUIRED") from None
+    directory = result_directory("radar", RADAR_RESULT_DIR, config.get("result_storage"))
+    store_result_pair(directory, f"radar_{athlete_id}_{as_of}.json", f"latest_{athlete_id}.json",
+                      payload, MAX_RESULT_BYTES)
     return {"stored": True, "athlete_id": int(athlete_id), "as_of": as_of}
 
 
@@ -204,6 +218,25 @@ def _redact_admin_text(value: str) -> str:
         clean,
     )
 
+def _sanitize_admin_details(value: Any, depth: int = 0) -> Any:
+    import re
+
+    if depth > 12:
+        raise ValueError("ADMIN_RESULT_DETAILS_TOO_DEEP")
+    if isinstance(value, dict):
+        sensitive = {"authorization", "proxyauthorization", "cookie", "setcookie", "password",
+                     "secret", "token", "accesstoken", "refreshtoken", "apikey", "clientsecret",
+                     "privatekey", "credential", "credentials"}
+        return {key: ("[redacted]" if re.sub(r"[^a-z0-9]", "", key.lower()) in sensitive
+                      else _sanitize_admin_details(child, depth + 1))
+                for key, child in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_admin_details(child, depth + 1) for child in value]
+    if isinstance(value, str):
+        return _redact_admin_text(value)
+    return value
+
+
 def _persist_admin_result(payload: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     import re
 
@@ -218,9 +251,12 @@ def _persist_admin_result(payload: dict[str, Any], config: dict[str, Any]) -> di
     state = str(payload.get("state") or "")
     if state not in ADMIN_STATES:
         raise ValueError("ADMIN_RESULT_STATE_INVALID")
-    if payload.get("trainingpeaks_writes") != 0:
+    if type(payload.get("trainingpeaks_writes")) is not int or payload["trainingpeaks_writes"] != 0:
         raise ValueError("ADMIN_RESULT_WRITE_GUARD_FAILED")
-    if str(payload.get("source_host") or "") != "ironman-prefect-staging":
+    storage = config.get("result_storage")
+    directory = result_directory("admin", ADMIN_RESULT_DIR, storage)
+    source_host = storage.admin_source_host if storage is not None else "ironman-prefect-staging"
+    if payload.get("source_host") != source_host:
         raise ValueError("ADMIN_RESULT_SOURCE_HOST_INVALID")
 
     clean: dict[str, Any] = {
@@ -228,27 +264,17 @@ def _persist_admin_result(payload: dict[str, Any], config: dict[str, Any]) -> di
         "job_id": job_id,
         "operation": operation,
         "state": state,
-        "source_host": "ironman-prefect-staging",
+        "source_host": source_host,
         "started_at_utc": payload.get("started_at_utc"),
         "finished_at_utc": payload.get("finished_at_utc"),
         "exit_code": payload.get("exit_code"),
         "revision": payload.get("revision"),
-        "details": payload.get("details") if isinstance(payload.get("details"), dict) else {},
+        "details": _sanitize_admin_details(payload["details"]) if isinstance(payload.get("details"), dict) else {},
         "output": _redact_admin_text(str(payload.get("output") or "")),
         "trainingpeaks_writes": 0,
     }
 
-    ADMIN_RESULT_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(ADMIN_RESULT_DIR, 0o700)
-    history = ADMIN_RESULT_DIR / f"{job_id}.json"
-    latest = ADMIN_RESULT_DIR / "latest.json"
-    raw = json.dumps(clean, indent=2, ensure_ascii=False) + "\n"
-    for path in (history, latest):
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(raw, encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(path)
-        os.chmod(path, 0o600)
+    store_result_pair(directory, f"{job_id}.json", "latest.json", clean, ADMIN_RESULT_MAX_BYTES)
     return {"stored": True, "job_id": job_id, "operation": operation, "state": state}
 
 
@@ -367,10 +393,17 @@ def _handler_factory(config: dict[str, Any]):
                     if not peer["result_writer"] or str(self.client_address[0]) not in config["result_writer_sources"]:
                         self._write_json(403, {"error": "RESULT_WRITER_NOT_ALLOWED"})
                         return
-                    if path == "/v1/radar-result":
-                        stored = _persist_radar_result(payload, config)
-                    else:
-                        stored = _persist_admin_result(payload, config)
+                    try:
+                        if path == "/v1/radar-result":
+                            stored = _persist_radar_result(payload, config)
+                        else:
+                            stored = _persist_admin_result(payload, config)
+                    except PermissionError:
+                        self._write_json(403, {"error": "RESULT_STORAGE_DENIED"})
+                        return
+                    except ConnectionError:
+                        self._write_json(503, {"error": "RESULT_STORAGE_BUSY"})
+                        return
                     self._write_json(200, {**stored, "trainingpeaks_writes": 0})
                     return
                 athlete_id = str(payload["athlete_id"])

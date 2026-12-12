@@ -6,7 +6,7 @@ supplies existing PKI material. IP allowlists remain an additional network gate.
 from __future__ import annotations
 
 import hashlib
-import json
+import ipaddress
 import math
 import os
 import re
@@ -16,6 +16,7 @@ import threading
 from contextlib import suppress
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, build_opener
 
 
@@ -169,11 +170,73 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def bridge_client_opener():
-    from scripts.ironman_jobs.ironman_authorization import read_host_file
+# Restrict addresses to exact local IPv4 or RFC1918 literals. Do not rely on
+# ipaddress.is_private (which includes documentation/reserved networks).
+_PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+))
+
+
+def private_bridge_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except (ValueError, TypeError):
+        return False
+    return any(addr in network for network in _PRIVATE_NETWORKS)
+
+
+def _bridge_origin(value: object) -> str:
+    if type(value) is not str:
+        raise BridgeTLSError("BRIDGE_PRIVATE_ORIGIN_REQUIRED")
+    try:
+        url = urlsplit(value)
+        port = url.port
+        host = url.hostname
+    except ValueError as exc:
+        raise BridgeTLSError("BRIDGE_PRIVATE_ORIGIN_REQUIRED") from exc
+    if (
+        host is None or not private_bridge_ip(host) or port is None or not 1024 <= port <= 65535
+        or value != f"https://{host}:{port}"
+    ):
+        raise BridgeTLSError("BRIDGE_PRIVATE_ORIGIN_REQUIRED")
+    return value
+
+
+def _client_tls_config() -> tuple[dict, str | None]:
+    from scripts.ironman_jobs.ironman_authorization import _json, read_host_file
 
     path = os.environ.get("IRONMAN_PRIVATE_BRIDGE_TLS_CONFIG")
     if not path:
         raise BridgeTLSError("BRIDGE_MTLS_CLIENT_REQUIRED")
-    config = json.loads(read_host_file(Path(path), 65536))
+    config = _json(read_host_file(Path(path), 65536))
+    if type(config) is not dict:
+        raise BridgeTLSError("BRIDGE_MTLS_CONFIGURATION_REQUIRED")
+    origin = _bridge_origin(config.pop("bridge_origin")) if "bridge_origin" in config else None
+    return validate_tls_config(config), origin
+
+
+def _client_opener(config: dict):
     return build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=tls_context(config)))
+
+
+def bridge_client_opener():
+    """Legacy fixed-destination caller; refuse a relocated route, never fall back."""
+    config, origin = _client_tls_config()
+    if origin is not None:
+        raise BridgeTLSError("BRIDGE_RELOCATED_ROUTE_REQUIRED")
+    return _client_opener(config)
+
+
+def bridge_client_transport(default_url: str):
+    """Same private TLS snapshot binds the destination and client identity.
+
+    Only trusted call sites pass a fixed endpoint URL; an installation can
+    relocate the origin, not select a different HTTP route. No redirects,
+    proxy, DNS resolution or public destination.
+    """
+    config, origin = _client_tls_config()
+    parts = urlsplit(default_url)
+    default_origin = _bridge_origin(f"https://{parts.hostname}:{parts.port}")
+    if default_url != default_origin + parts.path or not parts.path.startswith("/v1/"):
+        raise BridgeTLSError("BRIDGE_ROUTE_INVALID")
+    return _client_opener(config), (origin or default_origin) + parts.path

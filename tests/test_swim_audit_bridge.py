@@ -194,7 +194,7 @@ def test_http_boundary_does_not_retry_or_follow_redirect(monkeypatch, code, exce
         def open(self, request, timeout):
             calls.append((request.full_url, timeout))
             raise HTTPError(request.full_url, code, "private error", {}, io.BytesIO())
-    monkeypatch.setattr(transport, "bridge_client_opener", lambda: Opener())
+    monkeypatch.setattr(transport, "bridge_client_transport", lambda url: (Opener(), url))
     with pytest.raises(exception) as failure:
         _http_read({"target": TARGET})
     assert "private error" not in str(failure.value)

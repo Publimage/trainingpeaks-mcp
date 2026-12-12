@@ -19,7 +19,7 @@ from scripts.ironman_jobs.ironman_authorization import (
     require,
 )
 from scripts.ironman_jobs.ironman_unified_changeset_engine import digest
-from tp_mcp.operator_runtime import MODES, bind_operator_runtime
+from tp_mcp.operator_runtime import ADVISORY_MODE, MODES, bind_operator_runtime, valid_advisory_manifest
 
 _adapter_factory = None
 
@@ -38,6 +38,9 @@ def validate_worker_command(command):
             type(command["mode"]) is str and command["mode"] in (*MODES, "preview") and
             type(command["manifest"]) is dict and type(command["requested_targets"]) is list,
             "WORKER_COMMAND_SHAPE")
+    if command["mode"] == ADVISORY_MODE:
+        require(valid_advisory_manifest(command["manifest"], command["requested_targets"]),
+                "WORKER_COMMAND_SHAPE")
 
 
 @contextmanager
@@ -51,7 +54,7 @@ def worker_request(command, *, flow_source):
     cfg = _json(read_host_file(Path(config_path), 65536))
     fields = {"deployment_id", "flow_sha256", "draft_store", "ledger_path", "trust_config",
               "assertion_directory", "read_transport", "revocation_max_age_seconds", "enabled_write_kinds"}
-    require(type(cfg) is dict and set(cfg) == fields, "WORKER_CONFIG_SHAPE")
+    require(type(cfg) is dict and set(cfg) in (fields, fields | {"advisory"}), "WORKER_CONFIG_SHAPE")
     run = get_run_context().flow_run
     require(set(run.parameters) <= {"mode", "manifest", "requested_targets", "ledger_path", "read_transport"} and
             run.parameters.get("ledger_path") is None and run.parameters.get("read_transport") is None,
@@ -60,6 +63,8 @@ def worker_request(command, *, flow_source):
     source = Path(flow_source)
     require(hashlib.sha256(source.read_bytes()).hexdigest() == cfg["flow_sha256"], "WORKER_CODE_MISMATCH")
     validate_worker_command(command)
+    if command["mode"] == ADVISORY_MODE:
+        require("advisory" in cfg, "ADVISORY_WORKER_DISABLED")
     require(cfg["read_transport"] in {"local", "private_bridge"}, "WORKER_TRANSPORT_INVALID")
     require(type(cfg["revocation_max_age_seconds"]) is int and
             1 <= cfg["revocation_max_age_seconds"] <= 300, "WORKER_REVOCATION_POLICY_REQUIRED")
@@ -76,13 +81,21 @@ def worker_request(command, *, flow_source):
     runtime = compose_operator_runtime(ledger_path=cfg["ledger_path"], authorize_request=lambda _: False,
         read_transport=cfg["read_transport"], revocation_max_age_seconds=cfg["revocation_max_age_seconds"])
     with bind_operator_runtime(runtime):
-        authority_from_host().authorize_invocation(command)
+        principal = authority_from_host().authorize_invocation(command)
     # Dependency bootstrap runs only AFTER signed-command/revocation admission.
+    advisory_runner = None
+    if command["mode"] == ADVISORY_MODE:
+        from scripts.ironman_jobs.ironman_advisory_operator import configured_advisory_runner
+
+        advisory_runner = configured_advisory_runner(
+            Path(cfg["draft_store"]), principal=principal, configuration=cfg["advisory"],
+        )
     writers = _adapter_factory() if (_adapter_factory is not None and
         command["mode"] == "execute_bound" and cfg["enabled_write_kinds"]) else {}
     runtime = compose_operator_runtime(ledger_path=cfg["ledger_path"], authorize_request=lambda _: False,
         read_transport=cfg["read_transport"], revocation_max_age_seconds=cfg["revocation_max_age_seconds"],
-        writers=writers, enabled_write_kinds=frozenset(cfg["enabled_write_kinds"]))
+        writers=writers, enabled_write_kinds=frozenset(cfg["enabled_write_kinds"]),
+        advisory_enabled=advisory_runner is not None, run_advisory=advisory_runner)
     with bind_operator_runtime(runtime):
         yield runtime
 

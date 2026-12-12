@@ -16,7 +16,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from tp_mcp.bridge_tls import BridgeTLSError, bridge_client_opener
+from tp_mcp.bridge_tls import BridgeTLSError, bridge_client_transport
 
 SCHEMA = "IRONMAN_UNIFIED_PRIVATE_READ_V1"
 READ_PATH = "/v1/unified-resource-read"
@@ -216,13 +216,13 @@ def _remote_read(spec: dict) -> dict:
     validated = validate_spec(spec)
     raw = json.dumps({"spec": validated}, separators=(",", ":")).encode("utf-8")
     need(len(raw) <= REQUEST_MAX_BYTES, "UNIFIED_REQUEST_TOO_LARGE")
-    req = Request(READ_URL, data=raw, method="POST",
-                  headers={"Content-Type": "application/json"})
-    # No redirects and no environment proxy: restricted private VPC destination.
+    # No redirects or proxy; origin and credentials come from one protected snapshot.
     try:
-        opener = bridge_client_opener()
+        opener, read_url = bridge_client_transport(READ_URL)
     except (BridgeTLSError, OSError, ValueError):
         raise SecurityDenied("UNIFIED_BRIDGE_MTLS_REQUIRED") from None
+    req = Request(read_url, data=raw, method="POST",
+                  headers={"Content-Type": "application/json"})
     try:
         with opener.open(req, timeout=30) as response:
             need(response.status == 200, "UNIFIED_READ_HTTP_STATUS")
