@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from tp_mcp.client import TPClient
 from tp_mcp.tools._validation import format_validation_error
-from tp_mcp.tools.plan_library_batch import apply_library_batch
+from tp_mcp.tools.plan_library_batch import apply_library_batch, register_relative_lab
 from tp_mcp.tools.plan_transfer_core import TransferError
 from tp_mcp.tools.plan_transfer_provider import (
     MAX_PLAN_DAYS,
@@ -581,8 +581,12 @@ def _parse_plan_date(value: str) -> date_type | None:
         return None
 
 
+# TrainingPeaks payload coordinate for callers using relative weeks only.
+_DEFAULT_PROVIDER_PLAN_ANCHOR = date_type(2027, 1, 4)
+
+
 async def tp_create_training_plan(
-    title: str, start_date: str, week_count: int = 1,
+    title: str, start_date: str | None = None, week_count: int = 1,
     description: str | None = None,
 ) -> dict[str, Any]:
     """EXPERIMENTAL: create a private, minimal [MCP TEST] plan.
@@ -594,7 +598,9 @@ async def tp_create_training_plan(
         return _err("VALIDATION_ERROR", "Only [MCP TEST] plans may be created.")
     if not isinstance(week_count, int) or isinstance(week_count, bool):
         return _err("VALIDATION_ERROR", "week_count must be an integer.")
-    start = _parse_plan_date(start_date)
+    start = (
+        _DEFAULT_PROVIDER_PLAN_ANCHOR if start_date is None else _parse_plan_date(start_date)
+    )
     if start is None or start.weekday() != 0:
         return _err("VALIDATION_ERROR", "start_date must be a Monday (YYYY-MM-DD).")
     if week_count == _INTERMEDIATE_PILOT_WEEKS:
@@ -660,13 +666,25 @@ async def tp_create_training_plan(
         if d.get("isPublic") is True or d.get("price") not in (None, 0):
             return _err("PROTECTED_RESOURCE",
                         f"Plan {plan_id} is not confirmed private and unpriced; stop.")
+        if start_date is None and week_count < _INTERMEDIATE_PILOT_WEEKS:
+            try:
+                register_relative_lab(int(plan_id), title.strip(), start.isoformat(), week_count)
+            except (OSError, ValueError, TransferError):
+                return {**_err("WRITE_UNVERIFIED", "Plan created but relative calendar setup failed."),
+                        "plan_id": plan_id}
+        calendar_pending = not bool(d.get("startDate")) or not (
+            (d.get("dayCount") or 0) >= week_count * 7
+            or (d.get("weekCount") or 0) >= week_count
+        )
         return {
             "success": True, "plan_id": plan_id,
-            "title": title.strip(), "start_date": start.isoformat(),
+            "title": title.strip(),
+            **({"start_date": start.isoformat()} if start_date is not None else {}),
             "weeks": week_count, "requested_weeks": week_count,
             "provider_observed_weeks": d.get("weekCount"),
             "provider_observed_start_date": (d.get("startDate") or "")[:10] or None,
-            "calendar_bootstrap_pending": not bool(d.get("startDate")),
+            "calendar_bootstrap_pending": calendar_pending,
+            "calendar_ready": not calendar_pending,
             "is_public": d.get("isPublic", False),
             "verified": True,  # identity/private status only, not 24 populated weeks
         }

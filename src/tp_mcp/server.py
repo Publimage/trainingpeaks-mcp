@@ -840,18 +840,18 @@ TOOLS = [
         name="tp_create_training_plan",
         description=("EXPERIMENTAL: create one private, unpriced [MCP TEST] Training Plan. "
                      "Ordinary lab plans are 1-2 weeks; the exact named Intermediate "
-                     "archive pilot may be 24 weeks starting 2027-01-04. "
+                     "archive pilot may be 24 weeks. Plans use relative weeks and days. "
                      "No athlete calendar writes; never retry ambiguous POST."),
         input_schema={
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Any nonempty native note title"},
-                "start_date": {"type": "string", "description": "Monday YYYY-MM-DD"},
+                "title": {"type": "string", "description": "Private lab plan title starting with [MCP TEST]"},
                 "week_count": {"type": "integer", "minimum": 1, "maximum": 24,
-                               "description": "1-2 for ordinary private lab plans; 24 only for the locked [MCP TEST] IRONMAN Intermediate 24W - Archive Pilot, anchored 2027-01-04"},
+                               "description": ("1-2 for ordinary private lab plans; 24 only for the locked "
+                                               "[MCP TEST] IRONMAN Intermediate 24W - Archive Pilot")},
                 "description": {"type": "string"},
             },
-            "required": ["title", "start_date"],
+            "required": ["title"],
         },
     ),
     Tool(
@@ -2876,7 +2876,7 @@ async def _h_get_atp(args): return await tp_get_atp(start_date=args["start_date"
 @_handler("tp_create_training_plan")
 async def _h_create_training_plan(args):
     return await tp_create_training_plan(
-        title=args["title"], start_date=args["start_date"],
+        title=args["title"],
         week_count=args.get("week_count", 1),
         description=args.get("description"),
     )
