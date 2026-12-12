@@ -78,13 +78,44 @@ def _state_dir() -> Path:
     return Path.home() / ".local" / "share" / "tp-mcp" / "plan-library-batches"
 
 
-def _writable_plan_anchor(plan: Any, plan_id: int, title: str, owner: int) -> str:
+def register_relative_lab(plan_id: int, title: str, anchor: str, weeks: int) -> None:
+    directory = _state_dir()
+    with _locked(directory, f"plan-{plan_id}"):
+        _persist(directory / f"relative-lab-{plan_id}.json", {
+            "schema": "PLAN_TRANSFER_V1",
+            "binding": {"plan_id": plan_id, "title": title, "anchor": anchor},
+            "entries": {"weeks": weeks},
+        })
+
+
+def _relative_lab(plan_id: int, title: str) -> tuple[str, int] | None:
+    path = _state_dir() / f"relative-lab-{plan_id}.json"
+    if not (path.exists() or path.is_symlink()):
+        return None
+    record = _read_journal(path)
+    binding, weeks = record["binding"], record["entries"].get("weeks")
+    _need(binding.get("plan_id") == plan_id and binding.get("title") == title
+          and title.startswith("[MCP TEST]") and type(weeks) is int and weeks > 0,
+          "PROTECTED_RESOURCE")
+    anchor = _day(binding.get("anchor"))
+    _need(anchor.weekday() == 0, "PLAN_RANGE_INVALID")
+    return str(anchor), weeks * 7
+
+
+def _writable_plan_anchor(
+    plan: Any, plan_id: int, title: str, owner: int, relative_lab: tuple[str, int] | None = None,
+) -> str:
     _need(isinstance(plan, dict) and plan.get("ownerPersonId") == owner
           and plan.get("planId") == plan_id and plan.get("title") == title
           and plan.get("isPublic") is False and plan.get("price") in (0, None),
           "PROTECTED_RESOURCE")
+    if relative_lab is not None and not plan.get("startDate"):
+        _need(plan.get("workoutCount") in (0, None), "PLAN_NOT_CONFIRMED_EMPTY")
+        return relative_lab[0]
     start = _day(plan.get("startDate"))
-    return str(start - timedelta(days=start.weekday()))
+    anchor = str(start - timedelta(days=start.weekday()))
+    _need(relative_lab is None or anchor == relative_lab[0], "PLAN_ANCHOR_CHANGED")
+    return anchor
 
 
 def _plan_span(plan: dict[str, Any], anchor: str) -> int:
@@ -118,8 +149,9 @@ async def _manifest(
     plan = await _get(client, f"/plans/v1/plans/{plan_id}")
     owner = coach.get("personId") if isinstance(coach, dict) else None
     _need(type(owner) is int and owner > 0, "PROTECTED_RESOURCE")
-    anchor = _writable_plan_anchor(plan, plan_id, expected_title, owner)
-    span = _plan_span(plan, anchor)
+    relative_lab = _relative_lab(plan_id, expected_title)
+    anchor = _writable_plan_anchor(plan, plan_id, expected_title, owner, relative_lab)
+    span = relative_lab[1] if relative_lab else _plan_span(plan, anchor)
     _need(0 < span <= MAX_PLAN_DAYS, "PLAN_RANGE_INVALID")
     library_ids = _rows(await _get(client, "/exerciselibrary/v2/libraries"), "LIBRARY_INVENTORY_INVALID")
     libs: dict[int, list[dict[str, Any]]] = {}
@@ -150,6 +182,11 @@ async def _manifest(
         _need(key not in seen, "DUPLICATE_BATCH_SLOT")
         seen.add(key)
         manifest.append(prepared)
+    if not plan.get("startDate"):
+        _need(sum(item["date"] == anchor for item in manifest) == 1, "FIRST_WORKOUT_REQUIRED",
+              "Include exactly one real workout at Week 1 Monday to initialize the empty plan.")
+    if relative_lab is not None:
+        manifest.sort(key=lambda item: item["date"])
     return {"plan_id": plan_id, "title": expected_title, "owner": owner, "anchor": anchor}, manifest
 
 
@@ -206,6 +243,7 @@ async def apply_library_batch(
             digest = _sha([binding, manifest])
             if not dry_run:
                 _need(expected_digest == digest, "PREVIEW_CHANGED")
+            relative_lab = _relative_lab(plan_id, expected_title)
             directory = _state_dir()
             with nullcontext() if dry_run else _locked(directory, f"plan-{plan_id}"):
                 before = {}
@@ -223,8 +261,10 @@ async def apply_library_batch(
                     _need(existing == before[key], "TARGET_CHANGED_AFTER_PREFLIGHT")
                     if existing is None:
                         fresh = await _get(client, f"/plans/v1/plans/{plan_id}")
-                        _need(_writable_plan_anchor(fresh, plan_id, expected_title, binding["owner"])
+                        _need(_writable_plan_anchor(fresh, plan_id, expected_title, binding["owner"], relative_lab)
                               == binding["anchor"], "TARGET_CHANGED_AFTER_PREFLIGHT")
+                        _need(fresh.get("startDate") or item["date"] == binding["anchor"],
+                              "FIRST_WORKOUT_REQUIRED")
                     result = await _insert(client, plan_id, directory, item, rows, existing)
                     results.append({**view, **result})
         return {"success": True, "plan_id": plan_id, "dry_run": dry_run,
