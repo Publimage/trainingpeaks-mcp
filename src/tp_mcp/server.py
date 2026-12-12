@@ -2875,7 +2875,7 @@ async def _h_get_atp(args): return await tp_get_atp(start_date=args["start_date"
 @_handler("tp_create_training_plan")
 async def _h_create_training_plan(args):
     return await tp_create_training_plan(
-        title=args["title"], start_date=args.get("start_date"),
+        title=args["title"],
         week_count=args.get("week_count", 1),
         description=args.get("description"),
     )
