@@ -12,6 +12,12 @@ from scripts.ironman_jobs.ironman_unified_changeset_engine import (
 )
 
 
+def _matches_provider_id(value, expected: int) -> bool:
+    # Native library responses can encode the same numeric ID as a string.
+    return (type(value) is int and value == expected
+            or type(value) is str and value == str(expected))
+
+
 class ReviewedNativeStrengthInstructionsAdapter:
     def __init__(self, *, read_item, write_instructions=None, lab_targets=()):
         self.read_item = read_item
@@ -38,9 +44,10 @@ class ReviewedNativeStrengthInstructionsAdapter:
         library_id, item_id = self._ids(change)
         observed = self.read_item(library_id, item_id)
         self._check_denial(observed)
-        item = observed.get("item") if observed.get("kind") == "native_strength" else None
-        need(isinstance(item, dict) and item.get("id") == item_id
-             and item.get("libraryId") == library_id
+        item = (observed.get("item") if isinstance(observed, dict)
+                and observed.get("kind") == "native_strength" else None)
+        need(isinstance(item, dict) and _matches_provider_id(item.get("id"), item_id)
+             and _matches_provider_id(item.get("libraryId"), library_id)
              and item.get("workoutLibraryItemType") == "ActivityWorkoutTemplate",
              "NATIVE_STRENGTH_ITEM_IDENTITY")
         workout = item.get("workout")
