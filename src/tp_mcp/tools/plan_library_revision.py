@@ -19,6 +19,7 @@ from tp_mcp.tools.plan_library_batch import (
     _slot,
     _state_dir,
     _structure,
+    _valid_planned_extent,
     _writable_plan_anchor,
 )
 from tp_mcp.tools.plan_transfer_core import TransferError, _locked, _persist, _read_journal, _sha
@@ -38,7 +39,7 @@ def _check_prescription(row: dict[str, Any]) -> None:
     hours = row.get("totalTimePlanned")
     _need(isinstance(structure, dict) and bool(structure.get("structure"))
           and _validate_structured_workout(structure) is None and bool(structure.get("polyline"))
-          and type(hours) in (int, float) and isfinite(hours) and cast(float, hours) > 0,
+          and _valid_planned_extent(row.get("workoutTypeValueId"), structure, hours, row.get("distancePlanned")),
           "INVALID_CLASSIC_PRESCRIPTION")
     for field in ("distancePlanned", "tssPlanned", "ifPlanned"):
         value = row.get(field)

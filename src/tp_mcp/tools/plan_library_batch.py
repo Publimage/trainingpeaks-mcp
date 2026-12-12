@@ -35,6 +35,56 @@ def _prescription(row: dict[str, Any], *, source: bool) -> dict[str, Any]:
     }
 
 
+
+def _positive_finite(value: Any) -> bool:
+    return type(value) in (int, float) and 0 < value < float("inf")
+
+
+def _valid_planned_extent(sport: Any, structure: Any, hours: Any, distance: Any) -> bool:
+    """Accept duration-based workouts or measurable non-swim distance prescriptions.
+
+    A missing duration is not equivalent to an invalid Builder. A distance
+    prescription can contain timed warm-ups/recoveries; only meter steps count
+    toward its prescribed distance. Preserve null duration rather than invent
+    a pace. Swim retains its existing positive-duration requirement.
+    """
+    if _positive_finite(hours):
+        return True
+    if (hours is not None or type(sport) is not int or not 2 <= sport <= 13
+            or not _positive_finite(distance) or not isinstance(structure, dict)
+            or structure.get("primaryLengthMetric") != "distance"
+            or not structure.get("primaryIntensityMetric")
+            or not structure.get("primaryIntensityTargetOrRange")
+            or not isinstance(structure.get("polyline"), list)
+            or not structure["polyline"]):
+        return False
+    groups = structure.get("structure")
+    if not isinstance(groups, list) or not groups:
+        return False
+    meters = 0.0
+    for group in groups:
+        if not isinstance(group, dict):
+            return False
+        repetition = group.get("length")
+        steps = group.get("steps")
+        if (not isinstance(repetition, dict) or repetition.get("unit") != "repetition"
+                or type(repetition.get("value")) is not int or repetition["value"] <= 0
+                or not isinstance(steps, list) or not steps):
+            return False
+        for step in steps:
+            if not isinstance(step, dict):
+                return False
+            length = step.get("length")
+            if (not isinstance(length, dict) or length.get("unit") not in ("meter", "second")
+                    or not _positive_finite(length.get("value"))):
+                return False
+            if step.get("intensityClass") == "active" and not step.get("targets"):
+                return False
+            if length["unit"] == "meter":
+                meters += length["value"] * repetition["value"]
+    return _positive_finite(meters) and abs(meters - distance) <= 1e-6
+
+
 def _slot_key(item: dict[str, Any]) -> str:
     return _sha([item["date"], item["title"].casefold()])
 
@@ -142,7 +192,8 @@ async def _manifest(
         _need(type(prescription["sport"]) is int and 1 <= prescription["sport"] <= 13
               and isinstance(prescription["structure"], dict)
               and bool(prescription["structure"].get("structure"))
-              and type(prescription["hours"]) in (int, float) and 0 < prescription["hours"] < float("inf"),
+              and _valid_planned_extent(prescription["sport"], prescription["structure"],
+                                        prescription["hours"], prescription["distance"]),
               "SOURCE_NOT_STRUCTURED")
         prepared = {"date": date, "week": week, "day": day, "title": title, "library_id": lib_id,
                     "item_id": item_id, "prescription": prescription}
