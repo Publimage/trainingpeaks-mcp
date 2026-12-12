@@ -1,7 +1,8 @@
 #!/usr/bin/python3
-"""Read-only entry point for the dedicated Prefect staging SSH key."""
+"""Restricted entry point for the dedicated Prefect staging SSH key."""
 
 import os
+import re
 import subprocess
 import sys
 
@@ -33,6 +34,17 @@ def main():
             },
             check=False,
             timeout=30,
+        ).returncode
+
+    release = re.fullmatch(r"(deploy|rollback) ([0-9a-f]{64}) ([0-9a-f]{64})", command or "")
+    if len(sys.argv) == 1 and release:
+        return subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/local/libexec/ironman-prefect-staging-release.py",
+             *release.groups()],
+            cwd="/",
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            check=False,
+            timeout=125,
         ).returncode
 
     if command != "status" or len(sys.argv) != 1:
