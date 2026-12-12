@@ -75,6 +75,20 @@ class Native:
                 del workout["lastUpdatedAt"]
             if self.mode == "timestamp_nested_id":
                 workout["blocks"][0]["id"] = 999
+        if self.mode.startswith("duration_compliance"):
+            workout = self.items[0]["workout"]
+            workout["lastUpdatedAt"] = "2026-12-06T09:04:03"
+            workout["durationCompliancePercent"] = 0
+            if self.mode == "duration_compliance_invalid":
+                workout["durationCompliancePercent"] = 40
+            elif self.mode == "duration_compliance_bool":
+                workout["durationCompliancePercent"] = False
+            elif self.mode == "duration_compliance_nested":
+                workout["blocks"][0]["id"] = 999
+            elif self.mode == "duration_compliance_bad_timestamp":
+                workout["lastUpdatedAt"] = "not-a-timestamp"
+            elif self.mode == "duration_compliance_wrong_duration":
+                workout["prescribedDurationInSeconds"] = 1500
         if self.mode == "outer_only":
             self.items[0]["workout"]["title"] = "Forza | Old 35'"
         if self.mode == "drift":
@@ -399,6 +413,71 @@ def test_native_library_duration_keeps_ids_and_complete_prescription(wired):
     assert result["readback_verified"]
     before[0]["workout"]["prescribedDurationInSeconds"] = 1800
     assert n.items == before
+
+
+def _missing_duration(n):
+    n.items[0]["workout"].update(
+        prescribedDurationInSeconds=None,
+        durationCompliancePercent=None,
+        lastUpdatedAt="2026-12-06T08:55:02",
+    )
+
+
+def test_first_native_duration_accepts_observed_compliance_initialization(wired):
+    n, _, _ = wired
+    _missing_duration(n)
+    before = copy.deepcopy(n.items)
+    n.mode = "duration_compliance"
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), strength_duration_seconds=1200,
+    ))
+    assert result["readback_verified"]
+    assert result["provider_updated_fields"] == ["workout.durationCompliancePercent", "workout.lastUpdatedAt"]
+    before[0]["workout"].update(
+        prescribedDurationInSeconds=1200,
+        durationCompliancePercent=0,
+        lastUpdatedAt="2026-12-06T09:04:03",
+    )
+    assert n.items == before
+    assert len(n.posts) == 1
+    again = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), strength_duration_seconds=1200,
+    ))
+    assert again["already_current"] and len(n.posts) == 1
+
+
+@pytest.mark.parametrize("mode", [
+    "duration_compliance_invalid", "duration_compliance_bool", "duration_compliance_nested",
+    "duration_compliance_bad_timestamp", "duration_compliance_wrong_duration",
+])
+def test_first_duration_does_not_allow_other_drift(wired, mode):
+    n, _, _ = wired
+    _missing_duration(n)
+    n.mode = mode
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), strength_duration_seconds=1200,
+    ))
+    assert result["error_code"] == "PROVIDER_DRIFT"
+    assert not result["readback_verified"] and len(n.posts) == 1
+
+
+def test_duration_compliance_change_is_not_allowed_on_rename(wired):
+    n, _, _ = wired
+    _missing_duration(n)
+    n.mode = "duration_compliance"
+    result = rename()
+    assert result["error_code"] == "PROVIDER_DRIFT"
+
+
+def test_duration_compliance_change_is_not_allowed_when_duration_exists(wired):
+    n, _, _ = wired
+    _missing_duration(n)
+    n.items[0]["workout"]["prescribedDurationInSeconds"] = 1800
+    n.mode = "duration_compliance"
+    result = asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), strength_duration_seconds=1200,
+    ))
+    assert result["error_code"] == "PROVIDER_DRIFT"
 
 
 def test_native_instructions_only_preserves_title_and_prescription(wired):
