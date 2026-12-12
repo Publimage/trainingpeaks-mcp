@@ -672,3 +672,104 @@ def test_native_library_creation_rejects_foreign_library_and_mixed_input(wired_c
     classic.owner = OWNER + 1
     assert native_create(False)["error_code"] == "PROTECTED_RESOURCE"
     assert not native.posts
+
+
+def _measured_classic():
+    return {
+        "exerciseLibraryId": LID, "exerciseLibraryItemId": IID,
+        "itemName": "Measured distance test", "workoutTypeId": 3,
+        "totalTimePlanned": 55 / 60, "distancePlanned": 5000,
+        "velocityPlanned": None, "description": "Measured 5 km, warm-up and cool-down.",
+        "structure": {
+            "primaryLengthMetric": "distance",
+            "primaryIntensityMetric": "rpe",
+            "primaryIntensityTargetOrRange": "range",
+            "structure": [
+                {"type": "step", "length": {"unit": "repetition", "value": 1},
+                 "steps": [{"length": {"unit": "second", "value": 900},
+                            "intensityClass": "warmUp", "targets": [{"minValue": 2, "maxValue": 3}]}]},
+                {"type": "step", "length": {"unit": "repetition", "value": 1},
+                 "steps": [{"length": {"unit": "meter", "value": 5000},
+                            "intensityClass": "active", "targets": [{"minValue": 9, "maxValue": 10}]}]},
+            ],
+            "polyline": [[0, 0], [0.5, 1], [1, 0]],
+        },
+    }
+
+
+def clear_duration(**fields):
+    return asyncio.run(library.tp_update_library_item(
+        str(LID), str(IID), clear_planned_duration=True, **fields,
+    ))
+
+
+def test_explicit_clear_duration_preview_write_and_replay(wired):
+    native, classic, sessions = wired
+    before = _measured_classic()
+    classic.items = [copy.deepcopy(before)]
+    preview = clear_duration(dry_run=True)
+    assert preview["success"] and preview["provider_writes"] == 0
+    assert preview["current_duration_hours"] == before["totalTimePlanned"]
+    assert preview["planned_duration_hours"] is None
+    assert classic.items == [before] and not classic.puts
+    result = clear_duration()
+    assert result["success"] and result["readback_verified"]
+    assert classic.items == [{**before, "totalTimePlanned": None}]
+    assert len(classic.puts) == 1 and not native.posts and not sessions
+    again = clear_duration()
+    assert again["already_current"] and again["readback_verified"]
+    assert len(classic.puts) == 1
+
+
+@pytest.mark.parametrize("delta", [
+    {"distancePlanned": 6000},
+    {"workoutTypeId": 1},
+    {"velocityPlanned": 3.5},
+    {"structure": None},
+    {"exerciseLibraryId": 12345},
+])
+def test_clear_duration_requires_valid_measured_distance(wired, delta):
+    native, classic, sessions = wired
+    classic.items = [{**_measured_classic(), **delta}]
+    result = clear_duration()
+    assert result["error_code"] == "MEASURED_DISTANCE_REQUIRED"
+    assert not classic.puts and not sessions and not native.posts
+
+
+def test_clear_duration_rejects_conflicting_edit_and_native_route(wired):
+    native, classic, sessions = wired
+    classic.items = [_measured_classic()]
+    assert clear_duration(duration_hours=1)["error_code"] == "VALIDATION_ERROR"
+    classic.items = []
+    assert clear_duration()["error_code"] == "MEASURED_DISTANCE_REQUIRED"
+    assert not classic.puts and not sessions and not native.posts
+
+
+def test_clear_duration_requires_owned_library(wired):
+    native, classic, sessions = wired
+    classic.items = [_measured_classic()]
+    classic.owner = OWNER + 1
+    assert clear_duration()["error_code"] == "FORBIDDEN_OR_NOT_FOUND"
+    assert not classic.puts and not sessions and not native.posts
+
+
+def test_clear_duration_readback_is_authoritative(wired):
+    _, classic, _ = wired
+    classic.items = [_measured_classic()]
+    classic.persist_puts = False
+    assert clear_duration()["error_code"] == "LIBRARY_UPDATE_READBACK_MISMATCH"
+    assert len(classic.puts) == 1
+
+
+def test_clear_duration_schema_and_handler(wired):
+    from tp_mcp.server import _TOOLS_BY_NAME, _TOOL_HANDLERS
+
+    _, classic, _ = wired
+    classic.items = [_measured_classic()]
+    schema = _TOOLS_BY_NAME["tp_update_library_item"].input_schema
+    assert schema["properties"]["clear_planned_duration"]["type"] == "boolean"
+    result = asyncio.run(_TOOL_HANDLERS["tp_update_library_item"]({
+        "library_id": str(LID), "item_id": str(IID), "clear_planned_duration": True, "dry_run": True,
+    }))
+    assert result["success"] and result["provider_writes"] == 0
+    assert result["planned_duration_hours"] is None and not classic.puts
