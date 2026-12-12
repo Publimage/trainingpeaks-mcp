@@ -1601,17 +1601,33 @@ async def rename_native_strength_library_item(
             changed_paths.append("libraryId")
         if target.get("workoutLibraryItemType") != "ActivityWorkoutTemplate":
             changed_paths.append("workoutLibraryItemType")
-        # Confirmed by the reversible LAB test: this single provider-managed
-        # root field advances after a native template save. Never ignore nested IDs,
-        # prescription fields, or other metadata.
-        timestamp_changed = (
-            changed_paths == ["workout.lastUpdatedAt"]
+        # Allow only independently observed provider-managed root transitions.
+        # Adding the first planned duration to an uncompleted, undated template
+        # initializes duration compliance to zero. Neither rule permits a changed
+        # prescription, nested ID, completed history, or any unrelated metadata.
+        provider_updated_fields: list[str] = []
+        if (
+            "workout.durationCompliancePercent" in changed_paths
+            and strength_duration_seconds is not None
+            and baseline.get("prescribedDurationInSeconds") is None
+            and "durationCompliancePercent" in baseline
+            and baseline["durationCompliancePercent"] is None
+            and _undated_strength_template(source, library_id)
+            and _undated_strength_template(target, library_id)
+            and target["workout"].get("prescribedDurationInSeconds") == strength_duration_seconds
+            and type(target["workout"].get("durationCompliancePercent")) in (int, float)
+            and target["workout"]["durationCompliancePercent"] == 0
+        ):
+            provider_updated_fields.append("workout.durationCompliancePercent")
+        if (
+            "workout.lastUpdatedAt" in changed_paths
             and isinstance(target.get("workout"), dict)
             and _valid_native_rename_timestamp(
                 baseline.get("lastUpdatedAt"), target["workout"].get("lastUpdatedAt"),
             )
-        )
-        if changed_paths and not timestamp_changed:
+        ):
+            provider_updated_fields.append("workout.lastUpdatedAt")
+        if set(changed_paths) != set(provider_updated_fields):
             return _error(
                 "PROVIDER_DRIFT", "Native rename changed protected workout data.",
                 library_id=library_id, item_id=item_id,
@@ -1627,7 +1643,7 @@ async def rename_native_strength_library_item(
             already_current=False,
             **({"strength_duration_seconds": strength_duration_seconds}
                if strength_duration_seconds is not None else {}),
-            provider_updated_fields=["workout.lastUpdatedAt"] if timestamp_changed else [],
+            provider_updated_fields=provider_updated_fields,
         )
 
 
