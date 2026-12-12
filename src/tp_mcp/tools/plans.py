@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from tp_mcp.client import TPClient
 from tp_mcp.tools._validation import format_validation_error
-from tp_mcp.tools.plan_library_batch import apply_library_batch
+from tp_mcp.tools.plan_library_batch import apply_library_batch, register_relative_lab
 from tp_mcp.tools.plan_transfer_core import TransferError
 from tp_mcp.tools.plan_transfer_provider import (
     MAX_PLAN_DAYS,
@@ -666,6 +666,12 @@ async def tp_create_training_plan(
         if d.get("isPublic") is True or d.get("price") not in (None, 0):
             return _err("PROTECTED_RESOURCE",
                         f"Plan {plan_id} is not confirmed private and unpriced; stop.")
+        if start_date is None and week_count < _INTERMEDIATE_PILOT_WEEKS:
+            try:
+                register_relative_lab(int(plan_id), title.strip(), start.isoformat(), week_count)
+            except (OSError, ValueError, TransferError):
+                return {**_err("WRITE_UNVERIFIED", "Plan created but relative calendar setup failed."),
+                        "plan_id": plan_id}
         calendar_pending = not bool(d.get("startDate")) or not (
             (d.get("dayCount") or 0) >= week_count * 7
             or (d.get("weekCount") or 0) >= week_count
