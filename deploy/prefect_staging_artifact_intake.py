@@ -71,7 +71,7 @@ def jwt_for_app(app_id, encrypted_key):
         {"iat": now - 60, "exp": now + 240, "iss": app_id},
     ))
     key = subprocess.run(
-        ["/usr/bin/systemd-creds", "decrypt", str(encrypted_key), "-"],
+        ["/usr/bin/systemd-creds", "--name=github-app.pem", "decrypt", str(encrypted_key), "-"],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8,
     ).stdout
     with os.fdopen(os.memfd_create("github-release-key", os.MFD_CLOEXEC), "wb") as file:
