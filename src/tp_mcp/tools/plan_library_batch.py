@@ -183,8 +183,9 @@ async def _manifest(
         seen.add(key)
         manifest.append(prepared)
     if not plan.get("startDate"):
-        _need(sum(item["date"] == anchor for item in manifest) == 1, "FIRST_WORKOUT_REQUIRED",
-              "Include exactly one real workout at Week 1 Monday to initialize the empty plan.")
+        if sum(item["date"] == anchor for item in manifest) != 1:
+            raise TransferError("FIRST_WORKOUT_REQUIRED",
+                                "Include one real workout at Week 1 Monday to initialize the empty plan.")
     if relative_lab is not None:
         manifest.sort(key=lambda item: item["date"])
     return {"plan_id": plan_id, "title": expected_title, "owner": owner, "anchor": anchor}, manifest
