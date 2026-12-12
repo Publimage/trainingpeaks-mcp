@@ -1875,7 +1875,8 @@ TOOLS = [
                                     "description": "Replacement native blocks. Requires recalculated duration."},
                 "prescription_edits": {"type": "array", "minItems": 1, "items": {"type": "object"},
                                        "description": "Edit block_id, prescription_id, set_id, parameter and value."},
-                "dry_run": {"type": "boolean", "description": "Preview a native Strength update."},
+                "clear_planned_duration": {"type": "boolean", "description": "Explicit isolated edit: clear planned time of an owned classic measured-distance template; preserve its Builder and distance."},
+                "dry_run": {"type": "boolean", "description": "Preview a native Strength update or a planned-duration clear."},
             },
             "required": ["library_id", "item_id"],
         },
@@ -3296,6 +3297,7 @@ async def _h_update_lib_item(args):
         distance_meters=args.get("distance_meters"), strength_duration_seconds=args.get("strength_duration_seconds"),
         strength_blocks=args.get("strength_blocks"), prescription_edits=args.get("prescription_edits"),
         dry_run=args.get("dry_run", False),
+        clear_planned_duration=args.get("clear_planned_duration", False),
     )
 
 @_handler("tp_schedule_library_workout")
