@@ -61,6 +61,21 @@ class NativeStrengthInstructionsTests(unittest.TestCase):
         self.adapter.apply(self.prepare("Original"))
         self.assertEqual(self.adapter.read(self.change), original)
 
+    def test_accepts_native_provider_string_id_without_rewriting_snapshot(self):
+        self.live["item"]["id"] = "20"
+        change = self.prepare("Temporary")
+        self.adapter.apply(change)
+        self.assertEqual(self.adapter.read(change)["id"], "20")
+        self.assertEqual(self.writes, [(10, 20, "Temporary")])
+
+    def test_rejects_noncanonical_provider_id(self):
+        for other_id in ("020", "21", 20.0, True):
+            with self.subTest(other_id=other_id):
+                self.live["item"]["id"] = other_id
+                with self.assertRaisesRegex(ChangeStop, "ITEM_IDENTITY"):
+                    self.adapter.read(self.change)
+        self.assertEqual(self.writes, [])
+
     def test_scope_denied_before_reader(self):
         self.adapter.read_item = lambda *_: self.fail("Out-of-scope read")
         self.change["target"]["resource_id"] = 21
